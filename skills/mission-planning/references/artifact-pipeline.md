@@ -35,11 +35,11 @@
 ```
 
 ### 关键输入规则
-- **`fleet`（`prepare_candidates.py`）**：点名机写 `uav_ids`；未点名（任意机/派 N 架）**省略 `uav_ids`**，并传作业中心 `center_lon`/`center_lat`（及可选 `job_radius_m`）做附近预筛；有明确载荷要求传 `payload:["红外"]`（普通目视不传）。
+- **`fleet`（`prepare_candidates.py`）**：点名机写 `uav_ids`；未点名（任意机/派 N 架）**省略 `uav_ids`**，并传作业中心 `center_lon`/`center_lat`（及可选 `job_radius_m`）做附近预筛；有明确载荷要求传 `payload:["红外"]`（普通目视不传）；指定整趟航高时传 `flight_alt`。
 - **`regions`（`resolve_jobs.py`）**：
-  - 允许字段：`job_id, name, place, center_lon, center_lat, shape, radius, length, width, task_type, path_mode, entry_side, direction, laps, search_timeout, uav_id`。用户给了形状/尺寸就覆盖登记区；圆形必填 `radius`；矩形填 `shape:"rectangle", length:<东西向米>, width:<南北向米>`；几何模式 `path_mode` 可选 `"coverage"`（平行往复覆盖）或 `"boundary"`（沿边界绕飞，支持 `laps` 圈数与 `direction:"cw"|"ccw"`）；指定切入方位填 `entry_side:"south"|"north"|"east"|"west"`。
+  - 允许字段：`job_id, name, place, center_lon, center_lat, shape, radius, length, width, task_type, path_mode, entry_side, direction, laps, search_timeout, uav_id`（**`flight_alt` 不放此处，放 `fleet` 与 `costs` 顶层**）。用户给了形状/尺寸就覆盖登记区；圆形必填 `radius`；矩形填 `shape:"rectangle", length:<东西向米>, width:<南北向米>`；几何模式 `path_mode` 可选 `"coverage"`（平行往复覆盖）或 `"boundary"`（沿边界绕飞，支持 `laps` 圈数与 `direction:"cw"|"ccw"`）；指定切入方位填 `entry_side:"south"|"north"|"east"|"west"`。
   - **【必看】按地名解析时**：凡 `jobs` 中任一项写了 `"place":"<地点名>"`，`regions.input` **必须同时传 `"places": <query_location 返回的 data 原数组>`**（全为经纬度作业时省略 `places`）。
-- **`costs`（`planning_routes.py`）**：同机“先…再…”设 `"ordered": true`；**结束动作与单/往返**：**未指定是否返航时省略 `return_to_home`（默认 `true`，按往返计算，结束后返航+`land`）**；仅当用户**明确要求盘旋/悬停/待命/不返航**时传 `"return_to_home": false`（只算单程，结束后自动原地 `hover`、不加返航与 `land`）。全局速度传 `speed`，**仅作业段慢速时传 `work_speed`（保持转场巡航速度）**；**不向 `costs` 传 `required_drones`/`allowed_assignments`**。
+- **`costs`（`planning_routes.py`）**：同机“先…再…”设 `"ordered": true`；指定航高时传 `"flight_alt": <米>`；**结束动作与单/往返**：**未指定是否返航时省略 `return_to_home`（默认 `true`，按往返计算，结束后返航+`land`）**；仅当用户**明确要求盘旋/悬停/待命/不返航**时传 `"return_to_home": false`（只算单程，结束后自动原地 `hover`、不加返航与 `land`）。全局速度传 `speed`，**仅作业段慢速时传 `work_speed`（保持转场巡航速度）**；**不向 `costs` 传 `required_drones`/`allowed_assignments`**。
 - **`allocation`（`allocate.py`）**：
   - 两机共担/分区搜索某作业（“分成两块，各搜一块”或“派两架搜同一区域”）：写成 **1 个作业**，在 `allocation.input` 增加 `"extra_constraints":{"required_drones":2}`（点名机时加 `"allowed_assignments":{"J1":["UAV-A","UAV-B"]}`），不手拆作业，分区由 `build` 自动完成；
   - 无额外约束时省略 `extra_constraints`；多区共用同一批候选机但各区限定不同机号时，在 `extra_constraints.allowed_assignments` 逐作业列出各自允许机号。

@@ -1,6 +1,6 @@
 ---
 name: trajectory-generation
-description: 【单项航迹预览】负责：单项 A→B 距离/航线（query-path）或单区域路径预览（query-area），以及纯飞行/周期单趟只读预览。不负责：普通完整任务（已由 mission-planning 的 --pipeline 自动封装，勿单独读取）。
+description: 【单项航迹预览】负责：用户明确仅要求查看 A→B 距离/航线（query-path）或单区域路径只读预览（query-area）。不负责：凡指派或选定无人机执行飞行/巡逻/搜索的完整任务（即使直接给经纬度坐标也必须走 mission-planning，严禁落入本页只做预览）。
 ---
 
 # 航迹入口

@@ -75,11 +75,15 @@ def validate(request):
         if node["join"] not in ("all", "any"):
             _invalid("join须为all或any", node_id=nid)
         params = require(node.setdefault("params", {}), "params", dict)
-        permitted_params = {"duration_s", "target", "targets", "mode", "description", "until_step"}
+        permitted_params = {"duration_s", "target", "targets", "mode", "description", "until_step",
+                            "lon", "lat", "longitude", "latitude"}
         if set(params) - permitted_params:
             _invalid("步骤参数尚未支持，不能忽略用户要求", node_id=nid, fields=sorted(set(params) - permitted_params))
         if "duration_s" in params:
             finite(params["duration_s"], "duration_s", True)
+        for coord_k in ("lon", "lat", "longitude", "latitude"):
+            if coord_k in params:
+                finite(params[coord_k], coord_k)
         if action == "set_mode" and (not isinstance(params.get("mode"), str) or not params["mode"].strip()):
             _invalid("切换模式需要mode", node_id=nid)
         if action in GEOMETRY_ACTIONS:

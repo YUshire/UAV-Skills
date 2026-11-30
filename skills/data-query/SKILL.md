@@ -20,9 +20,11 @@ description: 【唯一查库入口】负责：只读 SQL 查询无人机资源�
 
 ### 标准 SQL 模板（互不依赖查询同轮并行）
 ```bash
-# 地点：一次同时匹配正式名和完整别名（可用 SELECT *）
+# 地点：按地名同时匹配正式名和别名；按坐标反查登记边界用小范围精确过滤（严禁拉全表 SELECT * FROM geo_library）
 uav_runtime/.venv/bin/python uav_runtime/run.py skills/data-query/scripts/query_location.py \
   --sql "SELECT * FROM geo_library WHERE region_name = '教学楼' OR instr(';' || COALESCE(alias,'') || ';',';教学楼;') > 0"
+# 坐标反查登记区域（仅当用户只给坐标要求飞“该坐标边界/整区”却未给尺寸时；已给形状与尺寸则直接计算不查库）：
+# --sql "SELECT * FROM geo_library WHERE abs(longitude - 121.619) < 0.002 AND abs(latitude - 24.994438) < 0.002"
 
 # 状态/资源：数字机号归一化 UAV-XXX（73/73号机/UAV-73 → UAV-073），多机用 IN (...)
 uav_runtime/.venv/bin/python uav_runtime/run.py skills/data-query/scripts/query_uav_status.py \
@@ -32,6 +34,8 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/data-query/scripts/query_
 - `--sql` 仅允许单条 `SELECT` / `WITH … SELECT`（外层双引号、内层单引号），每个脚本只能查自己的表。`uav_status` **没有 `alias` 和 `max_flight_radius`**。
 - 禁止 `PRAGMA`/`sqlite_master` 枚举，禁止写入，禁止用宽泛 `LIKE`+`LIMIT` 决定地点或拿 `LIMIT` 样本冒充全机队。
 - 地点多命中先结合地域/上下文收窄，仍有多个才列出询问；简称未命中再结合地域定向查；“默认位置”查 `alias LIKE '%默认位置%'`。
+- **同机多条件先查交集**：同一架机需同时满足多段筛选条件（如“续航最长”叠加“电量充足的小型机”）时，必须先查库核验是否存在同时满足的交集机型，确认无交集后再反问，禁止凭字面表述臆断冲突。
+- **按性能极值选机先筛周边**：遇到“抗风最高 / 续航最长 / 电量最高 / 升限最高 / 小型机”等未点名选机时，**先调 1 次 `prepare_candidates(center_lon, center_lat)` 筛出周边 `reachable_lb=true` 的入围机号，再只对这批机号用 `WHERE uav_id IN (...)` 查 `uav_resource` 排序**；严禁先不加范围拉全表 414 架（既会超长截断，又容易选中百公里外的不可达机）。
 
 ## 2. 合格候选机与预算筛选（`prepare_candidates.py`）
 ```bash
