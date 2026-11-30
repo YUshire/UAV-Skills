@@ -267,6 +267,163 @@ class NumericPlanningTests(unittest.TestCase):
         self.assertIn("patrol_move", cmds)
         self.assertNotIn("fuel_explore", cmds)
 
+    def test_single_uav_ids_and_named_transit_auto_bind_and_plan(self):
+        # C1/C2 pattern: top-level uav_ids=[uid] without per-node uav_id, and transit by place name
+        result = compute({
+            "uav_ids": ["UAV-275"],
+            "return_to_home": True,
+            "nodes": [
+                {"id": "A1", "action": "transit", "params": {"target": "高雄左营海军陆战队登陆码头"}},
+                {"id": "A2", "action": "transit", "params": {"target": "高雄冈山野战防空阵地"}},
+                {"id": "A3", "action": "hover", "params": {"duration_s": 120}},
+            ],
+            "edges": [{"from": "A1", "to": "A2"}, {"from": "A2", "to": "A3"}],
+        })
+        self.assertEqual(result["planning_status"], "PLANNED", result["reply"])
+        row = result["_summary"]["scenarios"][0]["assignments"][0]
+        self.assertEqual(row["uav_id"], "UAV-275")
+        self.assertGreater(row["estimated_range_m"], 30000)
+        self.assertIsNotNone(row["estimated_battery_after"])
+        cmds = [a["cmd"] for a in row["actions"]]
+        self.assertEqual(cmds, ["arm", "takeoff", "follow_path", "follow_path", "hover", "follow_path", "land"])
+
+    def test_unnamed_transit_report_auto_selects_uav_and_keeps_report(self):
+        # C4 pattern: pure point flight + report coordinates with no uav_ids
+        result = compute({
+            "nodes": [
+                {"id": "T1", "action": "transit", "params": {"lon": 121.648117, "lat": 25.178361, "target": "目标点"}},
+                {"id": "R1", "action": "report", "params": {"description": "回传坐标"}},
+            ],
+            "edges": [{"from": "T1", "to": "R1"}],
+        })
+        self.assertEqual(result["planning_status"], "PLANNED", result["reply"])
+        row = result["_summary"]["scenarios"][0]["assignments"][0]
+        self.assertTrue(row["uav_id"].startswith("UAV-"))
+        self.assertGreater(row["estimated_range_m"], 0)
+        cmds = [a["cmd"] for a in row["actions"]]
+        self.assertIn("report", cmds)
+        self.assertNotIn("fuel_explore", cmds)
+
+    def test_transit_report_before_patrol_propagates_single_aircraft(self):
+        # C3 pattern: required_drones=1 with transit -> report -> set_mode -> patrol
+        result = compute({
+            "speed": 8.0,
+            "constraints": {"required_drones": 1},
+            "nodes": [
+                {"id": "T1", "action": "transit", "params": {"lon": 121.562188, "lat": 25.148693}},
+                {"id": "R1", "action": "report", "params": {"description": "发送坐标"}},
+                {"id": "SM1", "action": "set_mode", "params": {"mode": "高清相机"}},
+                {"id": "P1", "action": "patrol",
+                 "job": {"center_lon": 121.528896, "center_lat": 25.175743, "shape": "circle",
+                         "radius": 37, "path_mode": "boundary", "laps": 2}},
+            ],
+            "edges": [{"from": "T1", "to": "R1"}, {"from": "R1", "to": "SM1"}, {"from": "SM1", "to": "P1"}],
+        })
+        self.assertEqual(result["planning_status"], "PLANNED", result["reply"])
+        row = result["_summary"]["scenarios"][0]["assignments"][0]
+        cmds = [a["cmd"] for a in row["actions"]]
+        self.assertIn("report", cmds)
+        self.assertIn("set_mode", cmds)
+        self.assertEqual(cmds.count("patrol_move"), 2)
+
+    def test_two_search_reports_inherit_uav_and_compact_deduplicates_branches(self):
+        # C9 pattern: 2 searches × 3 events = 9 scenarios; report inherits UAV and equivalent branches compact cleanly
+        result = compute({
+            "uav_ids": ["UAV-174"],
+            "work_speed": 3.0,
+            "flight_alt": 50.0,
+            "nodes": [
+                {"id": "S1", "action": "search",
+                 "job": {"center_lon": 121.55375, "center_lat": 25.156875, "shape": "circle",
+                         "radius": 12.5, "path_mode": "boundary", "laps": 2, "search_timeout": 600}},
+                {"id": "A1", "action": "report", "params": {"description": "报告目标1"}},
+                {"id": "S2", "action": "search",
+                 "job": {"center_lon": 121.6486, "center_lat": 25.1788, "shape": "circle",
+                         "radius": 50.0, "path_mode": "boundary", "laps": 3, "search_timeout": 600}},
+                {"id": "A2", "action": "report", "params": {"description": "报告目标2"}},
+            ],
+            "edges": [
+                {"from": "S1", "to": "A1", "on": "found"},
+                {"from": "S1", "to": "S2", "on": "completed"},
+                {"from": "S2", "to": "A2", "on": "found"},
+            ],
+        })
+        scens = result["_summary"]["scenarios"]
+        self.assertEqual(len(scens), 9)
+        by_id = {s["scenario_id"]: s for s in scens}
+        def cmds_of(s):
+            asgs = s.get("assignments") or by_id[s["same_assignments_as"]]["assignments"]
+            return [a["cmd"] for a in asgs[0]["actions"]]
+        both_found = next(s for s in scens if s["events"] == {"S1": "found", "S2": "found"})
+        none_found = next(s for s in scens if s["events"] == {"S1": "not_found", "S2": "not_found"})
+        self.assertEqual(cmds_of(both_found).count("report"), 2)
+        self.assertEqual(cmds_of(none_found).count("report"), 0)
+        # Compact deduplication collapses 9 branches to 4 distinct action profiles (keeping summary compact)
+        distinct_full = sum(1 for s in scens if "assignments" in s)
+        self.assertEqual(distinct_full, 4)
+
+    def test_mid_mission_return_resets_and_returns_after_second_task(self):
+        # lonlat-449 pattern: transit -> hover -> return -> search(boundary);
+        # mid-mission return must NOT block Task 2 or make Task 2 skip final return-home before landing.
+        result = compute({
+            "uav_ids": ["UAV-326"],
+            "speed": 30.34,
+            "work_speed": 3.0,
+            "nodes": [
+                {"id": "M1", "action": "transit", "params": {"lon": 121.503798, "lat": 25.032368}},
+                {"id": "H1", "action": "hover", "params": {"duration_s": 60}},
+                {"id": "R1", "action": "return"},
+                {"id": "S2", "action": "search",
+                 "job": {"center_lon": 121.561522, "center_lat": 25.147581, "shape": "circle",
+                         "radius": 28, "path_mode": "boundary", "laps": 1}},
+            ],
+            "edges": [{"from": "M1", "to": "H1"}, {"from": "H1", "to": "R1"}, {"from": "R1", "to": "S2"}],
+        })
+        self.assertNotEqual(result["planning_status"], "INFEASIBLE", result["reply"])
+        s = next(sc for sc in result["_summary"]["scenarios"] if "assignments" in sc)
+        actions = s["assignments"][0]["actions"]
+        cmds = [a["cmd"] for a in actions]
+        self.assertEqual(cmds[-2:], ["follow_path", "land"])
+        # Last follow_path must end at UAV-326 registered origin (121.468266, 25.08428), not Target 2.
+        last_wp = actions[-2]["params"]["waypoints"]["last"]
+        self.assertAlmostEqual(last_wp["longitude"], 121.468266, places=4)
+        self.assertAlmostEqual(last_wp["latitude"], 25.08428, places=4)
+
+    def test_redundant_same_center_transit_before_geometry_is_merged(self):
+        # lonlat-353 pattern: redundant transit to S2's exact center should not detour center->corner
+        result = compute({
+            "uav_ids": ["UAV-352"],
+            "flight_alt": 80.0,
+            "nodes": [
+                {"id": "S1", "action": "search",
+                 "job": {"center_lon": 120.446438, "center_lat": 23.475188, "shape": "circle",
+                         "radius": 150, "path_mode": "coverage", "entry_side": "south"}},
+                {"id": "M1", "action": "transit", "params": {"lon": 120.454125, "lat": 23.484813}},
+                {"id": "S2", "action": "search",
+                 "job": {"center_lon": 120.454125, "center_lat": 23.484813, "shape": "rectangle",
+                         "length": 400, "width": 300, "path_mode": "boundary", "laps": 1}},
+            ],
+            "edges": [{"from": "S1", "to": "M1"}, {"from": "M1", "to": "S2"}],
+        })
+        self.assertNotEqual(result["planning_status"], "INFEASIBLE", result["reply"])
+        row = result["_summary"]["scenarios"][0]["assignments"][0]
+        cmds = [a["cmd"] for a in row["actions"]]
+        self.assertEqual(cmds, ["arm", "takeoff", "follow_path", "fuel_explore", "follow_path", "patrol_move", "follow_path", "land"])
+        self.assertLessEqual(row["estimated_range_m"], row["range_budget_m"])
+
+    def test_fixed_assignments_on_non_geometry_node_binds_uav_id(self):
+        result = compute({
+            "uav_ids": ["UAV-275"],
+            "constraints": {"fixed_assignments": {"T1": "UAV-275", "H1": "UAV-275"}},
+            "nodes": [
+                {"id": "T1", "action": "transit", "params": {"lon": 120.258902, "lat": 22.686}},
+                {"id": "H1", "action": "hover", "params": {"duration_s": 60}},
+            ],
+            "edges": [{"from": "T1", "to": "H1"}],
+        })
+        self.assertEqual(result["planning_status"], "PLANNED", result["reply"])
+        self.assertEqual(result["_summary"]["scenarios"][0]["assignments"][0]["uav_id"], "UAV-275")
+
 
 if __name__ == "__main__":
     unittest.main()

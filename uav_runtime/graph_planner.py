@@ -102,34 +102,94 @@ def _compact_waypoints(waypoints):
 
 
 def _resolve_transit_dest(node, places):
-    """Extract (lon, lat) for a transit node from params text or geo_library."""
+    """Extract (lon, lat) for a transit node from explicit params, text, or geo_library."""
     params = node.get("params") or {}
+    lon_v = params.get("longitude") if params.get("longitude") is not None else params.get("lon")
+    lat_v = params.get("latitude") if params.get("latitude") is not None else params.get("lat")
+    if isinstance(lon_v, (int, float)) and isinstance(lat_v, (int, float)):
+        lon, lat = float(lon_v), float(lat_v)
+        if -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0:
+            return (lon, lat)
     texts = [str(params.get(k) or "") for k in ("description", "target")]
     for text in texts:
-        m = re.search(r"(-?\d{1,3}\.\d+)\s*[,，]\s*(-?\d{1,2}\.\d+)", text)
+        # Handle N/S + E/W tagged coordinates regardless of order (e.g. "N24.95, E121.35" or "25.17°N, 121.64°E")
+        m_lat = re.search(r"(?:([NS])\s*(\d{1,2}\.\d+)|(\d{1,2}\.\d+)\s*°?\s*([NS]))", text, re.IGNORECASE)
+        m_lon = re.search(r"(?:([EW])\s*(\d{1,3}\.\d+)|(\d{1,3}\.\d+)\s*°?\s*([EW]))", text, re.IGNORECASE)
+        if m_lat and m_lon:
+            lat_hemi = (m_lat.group(1) or m_lat.group(4)).upper()
+            lat_num = float(m_lat.group(2) or m_lat.group(3))
+            lon_hemi = (m_lon.group(1) or m_lon.group(4)).upper()
+            lon_num = float(m_lon.group(2) or m_lon.group(3))
+            lat = -lat_num if lat_hemi == "S" else lat_num
+            lon = -lon_num if lon_hemi == "W" else lon_num
+            if -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0:
+                return (lon, lat)
+        m = re.search(r"(-?\d{1,3}\.\d+)\s*[,，]\s*(-?\d{1,3}\.\d+)", text)
         if m:
-            lon, lat = float(m.group(1)), float(m.group(2))
+            a, b = float(m.group(1)), float(m.group(2))
+            if abs(a) <= 90.0 and 90.0 < abs(b) <= 180.0:
+                lon, lat = b, a
+            else:
+                lon, lat = a, b
             if -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0:
                 return (lon, lat)
     target = str(params.get("target") or "").strip()
     if target and places:
+        def _place_coords(p):
+            lon = p.get("region_center_longitude") if p.get("region_center_longitude") is not None else p.get("longitude")
+            lat = p.get("region_center_latitude") if p.get("region_center_latitude") is not None else p.get("latitude")
+            return (float(lon), float(lat)) if lon is not None and lat is not None else None
+
         for p in places:
             name = str(p.get("region_name") or "").strip()
             aliases = [a.strip() for a in str(p.get("alias") or "").split(";") if a.strip()]
             if target == name or target in aliases:
-                lon = p.get("region_center_longitude") if p.get("region_center_longitude") is not None else p.get("longitude")
-                lat = p.get("region_center_latitude") if p.get("region_center_latitude") is not None else p.get("latitude")
-                if lon is not None and lat is not None:
-                    return (float(lon), float(lat))
-        # Substring fallback when target carries suffix like "上空" or "处"
+                coords = _place_coords(p)
+                if coords is not None:
+                    return coords
+        # Longest substring match when target carries prefix/suffix (e.g. city prefix or "上空/处")
+        candidates = []
         for p in places:
             name = str(p.get("region_name") or "").strip()
-            if name and name in target:
-                lon = p.get("region_center_longitude") if p.get("region_center_longitude") is not None else p.get("longitude")
-                lat = p.get("region_center_latitude") if p.get("region_center_latitude") is not None else p.get("latitude")
-                if lon is not None and lat is not None:
-                    return (float(lon), float(lat))
+            aliases = [a.strip() for a in str(p.get("alias") or "").split(";") if a.strip()]
+            for label in [name, *aliases]:
+                if len(label) >= 4 and label in target:
+                    coords = _place_coords(p)
+                    if coords is not None:
+                        candidates.append((len(label), coords))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
     return None
+
+
+def _is_redundant_approach_transit(nids, idx, nodes, bindings, places):
+    """True when a transit node merely flies to the center of the immediately following geometry job."""
+    if idx + 1 >= len(nids):
+        return False
+    cur = nodes[nids[idx]]
+    nxt = nodes[nids[idx + 1]]
+    if cur["action"] != "transit" or nxt["action"] not in GEOMETRY_ACTIONS:
+        return False
+    dest = _resolve_transit_dest(cur, places)
+    if dest is None:
+        return False
+    job = deepcopy(nxt.get("job") or {})
+    if list(references(bind(job, bindings))):
+        return False
+    try:
+        if "center_from" in job:
+            pos = bind(job.pop("center_from"), bindings)
+            if isinstance(pos, dict) and "longitude" in pos and "latitude" in pos:
+                job.update(center_lon=pos["longitude"], center_lat=pos["latitude"])
+        job.update(job_id=nids[idx + 1], task_type=nxt["action"])
+        zone = resolve_jobs({"jobs": [job], "places": places})["jobs"][0]
+        center = zone.get("center")
+        if isinstance(center, (list, tuple)) and len(center) >= 2:
+            return _haversine_m(dest[0], dest[1], float(center[0]), float(center[1])) < 5.0
+    except Exception:
+        return False
+    return False
 
 
 def _uav_origin(record):
@@ -215,11 +275,14 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
         add("arm", {})
         add("takeoff", {"altitude": flight_alt})
 
-        for nid in nids:
+        for idx, nid in enumerate(nids):
             node = nodes[nid]
             kind = node["action"]
             params = bind(node.get("params") or {}, bindings)
             if kind == "transit":
+                if _is_redundant_approach_transit(nids, idx, nodes, bindings, places):
+                    continue
+                did_return = False
                 dest = _resolve_transit_dest(node, places)
                 if dest is not None and current_pos is not None:
                     leg = direct_route(current_pos, dest, flight_alt)
@@ -234,6 +297,7 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                     all_legs_resolved = False
                     add("follow_path", {"target": params.get("target") or params.get("description") or nid, "skip_unreachable": False})
             elif kind in GEOMETRY_ACTIONS:
+                did_return = False
                 job = deepcopy(node.get("job") or {})
                 has_unbound = bool(list(references(bind(job, bindings))))
                 if not has_unbound:
@@ -395,7 +459,7 @@ def _scenario_summary(variant):
             item["estimated_range_m"] = synthesized[uid]["estimated_range_m"]
             if synthesized[uid].get("estimated_battery_after") is not None:
                 item["estimated_battery_after"] = synthesized[uid]["estimated_battery_after"]
-        if uid in action_reports:
+        if uid in action_reports and variant.get("planning_status") not in ("INFEASIBLE", "BLOCKED"):
             item["actions"] = action_reports[uid]
         assignments.append(item)
     for uid, info in synthesized.items():
@@ -434,18 +498,33 @@ def _scenario_summary(variant):
     }
 
 
+def _sig_value(field, val):
+    if field != "assignments":
+        return val
+    cleaned = []
+    for row in val:
+        r = dict(row)
+        if isinstance(r.get("actions"), list):
+            r["actions"] = [{k: v for k, v in a.items() if k != "task_id"} for a in r["actions"]]
+        cleaned.append(r)
+    return cleaned
+
+
 def _compact_scenarios(variants):
     """Compact multi-branch summaries to stay under tool-result size limits."""
     items = [_scenario_summary(v) for v in variants]
-    if len(items) <= 3:
+    if len(items) <= 1:
         return items
-    seen = {field: {} for field in ("assignments", "violations", "pending")}
+    # Always deduplicate large assignments/actions across >=2 branches (e.g. not_found == timeout);
+    # keep small-graph pending/violations direct for <=3 branches to preserve concise branch clarity.
+    fields = ("assignments",) if len(items) <= 3 else ("assignments", "violations", "pending")
+    seen = {field: {} for field in fields}
     for item in items:
-        for field in ("assignments", "violations", "pending"):
+        for field in fields:
             val = item.get(field)
             if not val:
                 continue
-            sig = json.dumps(val, ensure_ascii=False, sort_keys=True)
+            sig = json.dumps(_sig_value(field, val), ensure_ascii=False, sort_keys=True)
             if sig in seen[field]:
                 item[f"same_{field}_as"] = seen[field][sig]
                 item.pop(field, None)
@@ -478,10 +557,10 @@ def _routes(request, graph, active, locked_owners=None, altitude_order=None, pla
         bound = bind(node, bindings)
         uncertain_parent = any(e["from"] in blocked for e in graph["incoming"][nid])
         unbound = bool(list(references(bound)))
-        # A moving target, point flight or intervening landing can change the
-        # next leg's origin. Never connect later jobs as if this step vanished.
+        # A moving target or intervening landing can change the next leg's origin.
+        # Returning to home brings the aircraft back to its known registered origin.
         changes_origin = node["action"] in {"track", "transit"}
-        if node["action"] in {"return", "land"}:
+        if node["action"] == "land":
             terminal_actors.add(node.get("uav_id"))
         affected = terminal_actors | moved_actors
         if node["action"] in GEOMETRY_ACTIONS and (None in affected or node.get("uav_id") in affected
@@ -508,15 +587,17 @@ def _routes(request, graph, active, locked_owners=None, altitude_order=None, pla
             jobs.append(job)
         if changes_origin:
             known_transit = (node["action"] == "transit"
-                             and node.get("uav_id") is not None
                              and _resolve_transit_dest(node, places_cache or []) is not None)
             if not known_transit:
                 blocked.add(nid)
                 pending.append(_issue("RUNTIME_TRAJECTORY", "保留该飞行步骤，实际路径确定后补算航程", nid))
-            moved_actors.add(node.get("uav_id"))
+                moved_actors.add(node.get("uav_id"))
     if not jobs:
-        if "required_drones" in request.get("constraints", {}):
-            pending.append(_issue("DEFERRED_FLEET_COUNT", "完整出动数量约束已保留，尚无可联合分配的已知区域作业"))
+        req_drones = request.get("constraints", {}).get("required_drones")
+        if req_drones is not None:
+            resolved_uavs = {nodes[nid].get("uav_id") for nid in active if nodes[nid].get("uav_id")}
+            if not resolved_uavs or len(resolved_uavs) != req_drones or blocked:
+                pending.append(_issue("DEFERRED_FLEET_COUNT", "完整出动数量约束已保留，尚无可联合分配的已知区域作业"))
         return None, None, None, pending
     candidate_args = {k: request[k] for k in ("flight_alt", "uav_ids", "exclude_uavs", "payload") if k in request}
     prepared = prepare_candidates(candidate_args)
@@ -583,7 +664,7 @@ def _routes(request, graph, active, locked_owners=None, altitude_order=None, pla
     return plan, actions, estimate, pending
 
 
-def _actors(graph, active, plan):
+def _actors(graph, active, plan, request=None):
     actors = {nid: ([graph["indexed"][nid]["uav_id"]] if graph["indexed"][nid].get("uav_id") else [])
               for nid in active}
     for row in (plan or {}).get("assignments", []):
@@ -593,17 +674,28 @@ def _actors(graph, active, plan):
     # Infer interface executor only when unique. An unresolved cross-UAV
     # executor must never silently inherit an arbitrary aircraft.
     for nid in active:
-        if actors[nid] or graph["indexed"][nid]["action"] == "report":
+        if actors[nid]:
             continue
         parents = {uid for e in graph["incoming"][nid] for uid in actors.get(e["from"], [])}
         if len(parents) == 1:
             actors[nid] = sorted(parents)
+    # Single-aircraft mission propagation (e.g. transit -> report -> patrol with required_drones=1):
+    # if the entire active scenario has exactly one resolved aircraft and no competing executors,
+    # bind upstream/unassigned interface steps to that same aircraft.
+    req = request or {}
+    single_uav_pool = sorted({uid for uids in actors.values() for uid in uids})
+    req_drones = (req.get("constraints") or {}).get("required_drones")
+    if len(single_uav_pool) == 1 and (req_drones == 1 or len(req.get("uav_ids") or []) == 1):
+        only_uav = single_uav_pool[0]
+        for nid in active:
+            if not actors[nid]:
+                actors[nid] = [only_uav]
     return actors
 
 
 def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
     active, nodes = variant["active"], graph["indexed"]
-    actors = _actors(graph, active, plan)
+    actors = _actors(graph, active, plan, request)
     metrics, rows, tail, climb, descent = {}, {}, {}, {}, {}
     transit_pos, transit_range_acc, transit_time_acc, transit_all_known, transit_max_dist = {}, {}, {}, {}, {}
     for row in (plan or {}).get("assignments", []):
@@ -653,25 +745,31 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
             duration = node["params"].get("duration_s")
             if kind in GEOMETRY_ACTIONS:
                 duration = metrics.get((nid, uid))
-            elif kind == "transit" and uid and uid not in rows:
-                dest = _resolve_transit_dest(node, places_cache or [])
-                rec = fleet.get(uid) or {}
-                origin = _uav_origin(rec)
-                prev_pos = transit_pos.get(uid, origin)
-                u_speed = request.get("speed") or rec.get("planning_speed") or rec.get("cruise_speed")
-                if dest is not None and prev_pos is not None and u_speed:
-                    leg_m = direct_route(prev_pos, dest, base_alt, points=0)["one_way_distance"]
-                    duration = leg_m / float(u_speed)
-                    transit_pos[uid] = dest
-                    transit_range_acc[uid] = transit_range_acc.get(uid, 0.0) + leg_m
-                    transit_time_acc[uid] = transit_time_acc.get(uid, 0.0) + duration
-                    if origin is not None:
-                        d0 = direct_route(origin, dest, base_alt, points=0)["one_way_distance"]
-                        transit_max_dist[uid] = max(transit_max_dist.get(uid, 0.0), d0)
-                    transit_all_known.setdefault(uid, True)
+            elif kind == "transit" and uid:
+                uid_nids = [n for n in active if uid in actors[n]]
+                if nid in uid_nids and _is_redundant_approach_transit(uid_nids, uid_nids.index(nid), nodes, request.get("runtime_bindings", {}), places_cache or []):
+                    duration = 0.0
                 else:
-                    transit_all_known[uid] = False
-                    pending.append(_issue("NEEDS_DURATION", "该步骤需要持续时间或实际路径耗时", nid))
+                    dest = _resolve_transit_dest(node, places_cache or [])
+                    rec = fleet.get(uid) or {}
+                    origin = _uav_origin(rec)
+                    prev_pos = transit_pos.get(uid, origin)
+                    u_speed = request.get("speed") or rec.get("planning_speed") or rec.get("cruise_speed")
+                    if dest is not None and prev_pos is not None and u_speed:
+                        leg_m = direct_route(prev_pos, dest, base_alt, points=0)["one_way_distance"]
+                        duration = leg_m / float(u_speed)
+                        transit_pos[uid] = dest
+                        if uid not in rows:
+                            transit_range_acc[uid] = transit_range_acc.get(uid, 0.0) + leg_m
+                            transit_time_acc[uid] = transit_time_acc.get(uid, 0.0) + duration
+                            if origin is not None:
+                                d0 = direct_route(origin, dest, base_alt, points=0)["one_way_distance"]
+                                transit_max_dist[uid] = max(transit_max_dist.get(uid, 0.0), d0)
+                            transit_all_known.setdefault(uid, True)
+                    else:
+                        if uid not in rows:
+                            transit_all_known[uid] = False
+                        pending.append(_issue("NEEDS_DURATION", "该步骤需要持续时间或实际路径耗时", nid))
             elif kind == "return":
                 if uid in tail:
                     duration = tail.get(uid)
@@ -735,8 +833,9 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
         actor_nodes = [nid for nid in active if uid in actors[nid]]
         ends = [clock[nid] for nid in actor_nodes]
         final = None if None in ends else max(ends)
-        explicit_return = any(nodes[nid]["action"] == "return" for nid in actor_nodes)
-        explicit_land = any(nodes[nid]["action"] == "land" for nid in actor_nodes)
+        flight_actor_nodes = [nid for nid in actor_nodes if nodes[nid]["action"] in FLIGHT_ACTIONS]
+        explicit_return = bool(flight_actor_nodes and nodes[flight_actor_nodes[-1]]["action"] == "return")
+        explicit_land = bool(flight_actor_nodes and nodes[flight_actor_nodes[-1]]["action"] == "land")
         extras = (0 if explicit_return else tail.get(uid, 0))
         down = 0 if explicit_land else descent.get(uid)
         final = None if final is None or down is None else final + extras + down
@@ -919,10 +1018,25 @@ def compute(request):
         if key in supplied:
             if not isinstance(supplied[key], dict if key != "single_owner_jobs" else list):
                 raise AtomicError("INVALID_ARGUMENT", key + "格式无效")
+            if key == "fixed_assignments":
+                # Transparently lift non-geometry node bindings (e.g. transit/hover/report)
+                # from fixed_assignments onto node.uav_id instead of rejecting them.
+                for j, uid in list(supplied["fixed_assignments"].items()):
+                    if j not in graph["indexed"]:
+                        raise AtomicError("INVALID_ARGUMENT", "分配约束引用未知节点", node_id=j)
+                    if graph["indexed"][j]["action"] not in GEOMETRY_ACTIONS:
+                        existing_uid = graph["indexed"][j].get("uav_id")
+                        if existing_uid and existing_uid != uid:
+                            raise AtomicError("INVALID_ARGUMENT", "固定归属与节点机号冲突", node_id=j)
+                        graph["indexed"][j]["uav_id"] = uid
+                        supplied["fixed_assignments"].pop(j, None)
+                continue
             if any(j not in graph["indexed"] or graph["indexed"][j]["action"] not in GEOMETRY_ACTIONS
                    for j in supplied[key]):
                 raise AtomicError("INVALID_ARGUMENT", "分配约束必须引用区域作业节点")
+    request = {**request, "constraints": supplied} if "constraints" in request else request
     variants = scenarios(graph, request.get("observed_events"))
+    places_cache = query({"entity": "places"})["places"]
     # Validate all explicit executors, even if they appear only in an interface
     # node or an as-yet inactive branch.
     explicit = sorted({n["uav_id"] for n in graph["nodes"] if n.get("uav_id")})
@@ -931,18 +1045,69 @@ def compute(request):
         require(selected, "uav_ids", list)
         if not set(explicit) <= set(selected):
             raise AtomicError("INVALID_ARGUMENT", "步骤指定机不在任务候选名单中")
+        if len(selected) == 1:
+            only_uid = selected[0]
+            for node in graph["nodes"]:
+                node.setdefault("uav_id", only_uid)
+            explicit = [only_uid]
     selected_records = []
     if explicit:
         args = {k: request[k] for k in ("flight_alt", "exclude_uavs", "payload") if k in request}
         selected_records = prepare_candidates(dict(args, uav_ids=explicit))["candidates"]
+    elif (selected is None
+          and not any(n["action"] in GEOMETRY_ACTIONS for n in graph["nodes"])
+          and supplied.get("required_drones", 1) == 1):
+        # Pure transit/action-only mission without named UAV: auto-select 1 reachable candidate.
+        transit_dests = [_resolve_transit_dest(n, places_cache) for n in graph["nodes"] if n["action"] == "transit"]
+        transit_dests = [d for d in transit_dests if d is not None]
+        if transit_dests:
+            cand_args = {k: request[k] for k in ("flight_alt", "exclude_uavs", "payload") if k in request}
+            cand_args.update(center_lon=transit_dests[0][0], center_lat=transit_dests[0][1])
+            cands = prepare_candidates(cand_args)["candidates"]
+            req_speed = request.get("speed")
+            base_alt = float(graph.get("flight_alt", DEFAULT_REF_ALT_M))
+            last_act = graph["nodes"][-1]["action"] if graph["nodes"] else None
+            rth_flag = request["return_to_home"] if "return_to_home" in request else (last_act not in ("hover", "wait"))
+            scored = []
+            for c in cands:
+                if req_speed is not None and isinstance(c.get("max_speed"), (int, float)) and req_speed > c["max_speed"] + 1e-6:
+                    continue
+                orig = _uav_origin(c)
+                if orig is None:
+                    continue
+                cur = orig
+                est_m, max_d = 0.0, 0.0
+                for dest in transit_dests:
+                    est_m += direct_route(cur, dest, base_alt, points=0)["one_way_distance"]
+                    max_d = max(max_d, direct_route(orig, dest, base_alt, points=0)["one_way_distance"])
+                    cur = dest
+                if rth_flag and cur != orig:
+                    est_m += direct_route(cur, orig, base_alt, points=0)["one_way_distance"]
+                rb = c.get("range_budget")
+                mr = c.get("max_flight_radius")
+                if isinstance(mr, (int, float)) and max_d > mr + 1e-6:
+                    continue
+                if isinstance(rb, (int, float)) and est_m > rb + 1e-6:
+                    continue
+                scored.append((est_m, c))
+            if scored:
+                scored.sort(key=lambda x: x[0])
+                best = scored[0][1]
+                selected_records = [best]
+                for node in graph["nodes"]:
+                    node.setdefault("uav_id", best["uav_id"])
+                explicit = [best["uav_id"]]
     fleet = {r["uav_id"]: r for r in query({"entity": "fleet"})["fleet"]}
     fleet.update({r["uav_id"]: r for r in selected_records})
-    places_cache = query({"entity": "places"})["places"]
     output, locked_owners, altitude_order = [], {}, list(explicit)
     for index, variant in enumerate(variants, 1):
         result = dict(variant, scenario_id=f"B{index}")
         try:
             plan, actions, estimate, pending = _routes(request, graph, variant["active"], locked_owners, altitude_order, places_cache)
+            if isinstance(estimate, dict):
+                for c in estimate.get("candidates") or []:
+                    if isinstance(c, dict) and c.get("uav_id"):
+                        fleet[c["uav_id"]] = c
             result.update(_timing(request, graph, variant, plan, fleet, pending, places_cache))
             result.update(pending=pending, geometry_plan=plan, geometry_actions=actions,
                           cost_estimate=estimate, geometry_scope="known_connected_prefix",
@@ -961,9 +1126,28 @@ def compute(request):
             result["planning_status"] = ("INFEASIBLE" if physical_failure else "BLOCKED" if action_failure
                                          else "CONDITIONAL" if pending else "PLANNED")
             if _show_actions_flag():
-                result["synthesized_actions"] = _synthesize_scenario_actions(
+                synth = _synthesize_scenario_actions(
                     request, graph, result, plan, actions, result["actors"], fleet, places_cache, altitude_order
                 )
+                # Enforce range & flight-radius budgets on fully resolved synthesized routes (e.g. transit + geometry or multi-leg branches).
+                existing_viol_keys = {(v.get("code"), v.get("message", "")[:12]) for v in result["violations"]}
+                for uid, info in synth.items():
+                    if not info.get("all_legs_resolved"):
+                        continue
+                    est_r = info.get("estimated_range_m")
+                    rb = info.get("range_budget_m")
+                    if isinstance(est_r, (int, float)) and isinstance(rb, (int, float)) and est_r > rb + 1e-6:
+                        if not any(v.get("code") == "RANGE_BUDGET" and uid in v.get("message", "") for v in result["violations"]):
+                            result["violations"].append(_issue("RANGE_BUDGET", f"{uid}预计水平航程{est_r:.1f}米超过可用航程预算{rb:.1f}米"))
+                    max_d = info.get("max_point_dist_m")
+                    max_r = (fleet.get(uid) or {}).get("max_flight_radius")
+                    if isinstance(max_d, (int, float)) and isinstance(max_r, (int, float)) and max_d > max_r + 1e-6:
+                        if not any(v.get("code") == "FLIGHT_RADIUS" and uid in v.get("message", "") for v in result["violations"]):
+                            result["violations"].append(_issue("FLIGHT_RADIUS", f"{uid}目标点距起飞点{max_d:.1f}米超过最大飞行半径{max_r:g}米"))
+                if result["violations"] and result["planning_status"] not in ("INFEASIBLE", "BLOCKED"):
+                    result["planning_status"] = "INFEASIBLE"
+                    synth = {}
+                result["synthesized_actions"] = synth
         except AtomicError as exc:
             result.update(planning_status="CONDITIONAL" if exc.code == "PREFIX_ALLOCATION_UNCONFIRMED" else "INFEASIBLE" if exc.code in {
                 "NO_FEASIBLE_ALLOCATION", "BUDGET_EXCEEDED", "ALTITUDE_INFEASIBLE", "NO_CANDIDATE", "CANDIDATE_EXCLUDED"

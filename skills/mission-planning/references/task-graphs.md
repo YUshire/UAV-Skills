@@ -11,7 +11,7 @@
    - 将任务图 JSON 写入 `artifacts/requests/tg_<唯一名>.json`，执行：
      `uav_runtime/.venv/bin/python uav_runtime/run.py skills/mission-planning/scripts/plan_task_graph.py --input-file artifacts/requests/tg_<唯一名>.json`
    - **严禁**再重复跑普通 `--pipeline` 或多次试探 `plan_task_graph`。
-   - **纯飞行（`transit`）与超预算硬截断**：仅当含 `transit` 且需全航段距离估算时，**同轮并行**调 `offline-preview.md` 的 `query-path`/`query-area` 与 1 次 `prepare_candidates`；**一旦预览总航程已超 `range_budget`，立刻止损按超预算交付，禁止手算大圆距离、禁止反事实假设（不返航/提速/满电）、禁止再套跑 `--pipeline`**。
+   - **纯飞行（`transit`）与超预算硬截断**：`transit` 节点在 `params` 中直接填 `lon`/`lat`（或 `target` 登记地名）后，规划器会自动核算航程、电量并组装 `follow_path` 动作（单机 `uav_ids` 或 `required_drones:1` 会自动绑定到全部节点，未点名纯飞行也可自动选机），无需再手调 `offline-preview.md` 估算。`search`/`patrol` 节点已自带转场段，无需在其前方额外加同坐标 `transit`；“等待下一步指令”在任务末尾按 `hover`（不返航）处理，在中段出现时如实标注时长待人工指令确定，严禁自行编造秒数。一旦返回超预算（`INFEASIBLE`），立刻止损按超预算交付，禁止手算大圆距离、禁止反事实假设、禁止再套跑 `--pipeline`。
    - 若工具返回 `INFEASIBLE` / `BLOCKED` / `TIME_RESERVATION`，直接读 [diagnostics.md](diagnostics.md) 按表处置（如 `retained_uav_ids` 非空或需查周边替代机，调 1 次 `prepare_candidates`）。
 3. **目标校验（仅带检测目标时）**：
    - 读 `target-detection/SKILL.md`，用 `summary.task_keys`（或对应分支 `summary.scenarios[*].task_key`）作 `search_id`，仅对带检测目标的搜索执行机调 `validate_targets.py`。
@@ -36,10 +36,10 @@
 | `action` | 区域动作：`search`、`patrol`；接口动作：`scan`、`track`、`observe`、`record_start`、`record_stop`、`photo`、`set_mode`、`hover`、`wait`、`report`、`transit`、`return`、`land` |
 | `uav_id` | 仅单架指定机时填。**多机共担或自动选机时省略节点层 `uav_id`**，改在顶层 `constraints` 写 `allowed_assignments` 与全局整数 `required_drones` |
 | `job` | **仅 `search`/`patrol` 必填**（`place` 或 `center_lon/center_lat` + `shape` + 尺寸 + 可选 `path_mode:"coverage"|"boundary"`、`entry_side:"south"|"north"|"east"|"west"`、`direction:"cw"|"ccw"`、`laps`、`search_timeout`、`name`；沿边界搜索/绕飞 N 圈搜目标设 `action:"search", path_mode:"boundary", laps:N`；发现后动态区域用 `"center_from":{"from_step":"S1","field":"target_position"}` 且须受 `found` 约束）。**严禁在 `job` 内写 `job_id`/`uav_id`/`task_type`** |
-| `params` | **仅允许 6 个键**：`duration_s`（正秒数）、`mode`、`target`、`targets`、`description`、`until_step`（其他键报错）。`transit`/`report`/`scan`/`track`/`observe` **不写 `job`**；`track` 的 `params.target` 填目标名称字符串（如 `"发现目标"`），**严禁**写 `{"from_step":...,"field":"target"}`（动态引用唯一合法格式为 `{"from_step":"S1","field":"target_position"}` 且仅限 `found` 分支） |
+| `params` | **仅允许**：`duration_s`（正秒数）、`mode`、`target`、`targets`、`description`、`until_step`、`lon`/`lat`（或 `longitude`/`latitude`，供 `transit` 传精确坐标）。`transit`/`report`/`scan`/`track`/`observe` **不写 `job`**；`track` 的 `params.target` 填目标名称字符串（如 `"发现目标"`），**严禁**写 `{"from_step":...,"field":"target"}`（动态引用唯一合法格式为 `{"from_step":"S1","field":"target_position"}` 且仅限 `found` 分支） |
 | `join` | 默认 `all`（全部前置满足）；`any`（任一满足）。未指定结束动作时省略显式 `return`/`land`（默认往返并在末尾自动返航+`land`）；仅明确要求原地悬停/待命时设 `"return_to_home": false`（单程并以 `hover` 结束），也可显式加 `hover`；若显式写了汇合节点且同时依赖互斥/条件分支，须设 `join:"any"` |
 
-- **依赖边**：`{"from":"S1","to":"T1","on":"completed|found|not_found|timeout"}`（省略 `on` 默认 `completed`；后三者仅来自 `search` 且互斥）。无界循环（“直到找到”）须先说明需有限终止条件或展开为有界节点。
+- **依赖边与“完成前项”语义**：`{"from":"S1","to":"T1","on":"completed|found|not_found|timeout"}`（省略 `on` 默认 `completed`；后三者仅来自 `search` 且互斥）。连续多目标搜索中，“完成前项后再执行后项”用 `on:"completed"`（无论发现目标并报告还是扫完规定圈数/超时，均视为前项完成并转入后项，绝不无限循环）；仅明确要求“发现才继续”时用 `on:"found"`。无界循环（“直到找到”）须先说明需有限终止条件或展开为有界节点。
 - **模糊/动态语义默认建模约定（禁止发散与反复改图）**：
   - **未点名机号**：用户仅说“找架续航较好/空闲的无人机”而未指定机号时，**省略顶层 `uav_ids` 与节点 `uav_id`**，让规划器自动在全部可达机中择优（避免手选单机漏掉默认航高即可行的更近机）；
   - **载荷保真**：用户未明确指定载荷（如仅说“扫描战壕”未提激光雷达）时，严禁擅自加 `payload` 过滤；

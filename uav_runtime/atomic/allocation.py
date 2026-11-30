@@ -170,7 +170,50 @@ def _grouped_costs(data, candidates, uids):
 
 
 def _infeasibility_diagnosis(scenario, uids, jids):
-    """Prove a waiting lower bound only for forced pairs with a sole job."""
+    """Prove budget lower bounds for single-UAV multi-job tours or forced pairs."""
+    if len(uids) == 1 and len(jids) >= 2:
+        row = scenario["uavs"][0]
+        n = len(jids)
+        tr, tt = row["transfer_range"], row["transfer_time"]
+        wr, wt = row["patrol_range_base"], row["patrol_time_base"]
+        # Sequential tour 0 -> 1 -> ... -> n -> 0 (exact for ordered tasks and a concrete tour check)
+        legs = []
+        seq_r, seq_t = 0.0, 0.0
+        prev = 0
+        for j in range(1, n + 1):
+            dr, dt = tr[prev][j], tt[prev][j]
+            if dr is None or dt is None:
+                seq_r = None
+                break
+            seq_r += dr + (wr[j] or 0.0)
+            seq_t += dt + (wt[j] or 0.0)
+            legs.append({"from": "home" if prev == 0 else jids[prev - 1], "to": jids[j - 1],
+                         "transit_m": round(dr, 1), "work_m": round(wr[j] or 0.0, 1)})
+            prev = j
+        if seq_r is not None and tr[prev][0] is not None and tt[prev][0] is not None:
+            back_r, back_t = tr[prev][0], tt[prev][0]
+            seq_r += back_r
+            seq_t += back_t
+            legs.append({"from": jids[prev - 1], "to": "home", "transit_m": round(back_r, 1), "work_m": 0.0})
+            rb, tb = row["max_range"], row["max_endurance"]
+            r_over = seq_r > rb + 1e-6
+            t_over = seq_t > tb + 1e-6
+            if r_over or t_over:
+                bc = ("RANGE_AND_TIME_BUDGET" if (r_over and t_over)
+                      else "RANGE_BUDGET" if r_over else "TIME_BUDGET")
+                return {
+                    "binding_constraint": bc,
+                    "uav_id": uids[0],
+                    "sequential_total_range_m": round(seq_r, 1),
+                    "range_budget_m": round(rb, 1),
+                    "range_excess_m": round(max(0.0, seq_r - rb), 1),
+                    "sequential_total_time_s": round(seq_t, 1),
+                    "time_budget_s": round(tb, 1),
+                    "time_excess_s": round(max(0.0, seq_t - tb), 1),
+                    "legs": legs,
+                    "message": (f"{uids[0]} 单机连续完成 {'→'.join(jids)} 往返总航程约 {seq_r:.1f} m"
+                                f"（预算 {rb:.1f} m）、总耗时约 {seq_t:.1f} s（预算 {tb:.1f} s），超出单趟可用预算。"),
+                }
     if scenario.get("required_drones") != len(uids):
         return {}
     eligible = scenario["eligible_uavs"]
