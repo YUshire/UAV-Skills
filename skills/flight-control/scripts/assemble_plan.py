@@ -25,6 +25,25 @@ def _haversine_m(lon1, lat1, lon2, lat2):
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
+def _round_point(pt):
+    """Round compact display waypoint coordinates without altering raw trajectory precision."""
+    if not isinstance(pt, dict):
+        return pt
+    out = dict(pt)
+    for k in ("longitude", "latitude"):
+        if isinstance(out.get(k), float):
+            out[k] = round(out[k], 6)
+    if isinstance(out.get("altitude"), float):
+        out["altitude"] = round(out["altitude"], 2)
+    return out
+
+
+def _round_box(box):
+    if isinstance(box, list) and len(box) == 3 and all(isinstance(v, (int, float)) for v in box):
+        return [round(float(box[0]), 6), round(float(box[1]), 6), round(float(box[2]), 2)]
+    return box
+
+
 def _actions_view(raw):
     """Show the assembled sequence without repeating long waypoint arrays."""
     view = []
@@ -33,8 +52,11 @@ def _actions_view(raw):
         waypoints = params.get("waypoints")
         if isinstance(waypoints, list):
             params["waypoints"] = {"count": len(waypoints),
-                                   "first": waypoints[0] if waypoints else None,
-                                   "last": waypoints[-1] if waypoints else None}
+                                   "first": _round_point(waypoints[0]) if waypoints else None,
+                                   "last": _round_point(waypoints[-1]) if waypoints else None}
+        for bk in ("box_min", "box_max"):
+            if bk in params:
+                params[bk] = _round_box(params[bk])
         view.append({"cmd": action["cmd"], "task_id": action["task_id"],
                      "step_id": action["step_id"], "params": params})
     return view
@@ -86,7 +108,7 @@ def compute(request):
                 add("follow_path", {"waypoints": required(step, "waypoints"), "skip_unreachable": False})
                 ends_with_hover = False
             elif kind == "search":
-                if step.get("path_mode") == "boundary":
+                if step.get("path_mode") == "boundary" or step.get("use_waypoints"):
                     laps = step.get("laps", 1)
                     if type(laps) is not int or laps < 1:
                         raise AtomicError("INVALID_ARGUMENT", "边界搜索 laps 须为正整数")
@@ -120,15 +142,20 @@ def compute(request):
                                 "message": str(exc), "validated": False, "submitted": False})
             continue
         report = {key: deepcopy(required(assignment, key)) for key in REPORT_FIELDS}
+        for fk in ("range_budget", "time_budget", "estimated_range_m", "estimated_battery_after", "flight_remain"):
+            if isinstance(report.get(fk), float):
+                report[fk] = round(report[fk], 2)
         report.update(
             speed=speed,
-            origin={"longitude": origin["longitude"], "latitude": origin["latitude"]},
+            origin={"longitude": round(origin["longitude"], 6) if isinstance(origin.get("longitude"), float) else origin["longitude"],
+                    "latitude": round(origin["latitude"], 6) if isinstance(origin.get("latitude"), float) else origin["latitude"]},
             action_count=len(batch),
             validated=True,
             submitted=False,
         )
         if assignment.get("estimated_time_s") is not None:
-            report["estimated_time_s"] = assignment["estimated_time_s"]
+            est_t = assignment["estimated_time_s"]
+            report["estimated_time_s"] = round(est_t, 2) if isinstance(est_t, float) else est_t
         job_centers = {
             j["job_id"]: j.get("center")
             for j in plan.get("jobs", [])

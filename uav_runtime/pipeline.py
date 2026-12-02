@@ -1,11 +1,12 @@
 """Pass exact artifact references between local numeric skills; stop on failure."""
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 
-from .atomic.common import AtomicError, checked_input_path, load_json
+from .atomic.common import AtomicError, checked_input_path, compact_stdout_payload, load_json
 from .paths import ROOT
 
 
@@ -59,7 +60,7 @@ def compute(request):
         process = subprocess.run(
             [sys.executable, "-B", str(ROOT / "uav_runtime/run.py"), step["script"],
              "--input", json.dumps(value, ensure_ascii=False, allow_nan=False)],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+            cwd=ROOT, env={**os.environ, "UAV_PIPELINE_CHILD": "1"}, capture_output=True, text=True, encoding="utf-8")
         try:
             result = load_json(process.stdout)
             if not isinstance(result, dict):
@@ -106,5 +107,6 @@ def main(argv=None):
         result = {"status": exc.code, "message": str(exc), **exc.details, "artifact_created": False}
     except (OSError, ValueError, TypeError) as exc:
         result = {"status": "PIPELINE_ERROR", "message": str(exc), "artifact_created": False}
-    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    result = compact_stdout_payload(result)
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
     return 0 if result.get("status") == "OK" else 2

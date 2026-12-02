@@ -55,8 +55,8 @@ def normalize_decision(assignments, owners=None):
         routes[uid] = list(jobs)
         for jid in jobs:
             derived.setdefault(jid, []).append(uid)
-    if any(len(uids) > 2 for uids in derived.values()):
-        _fail("每个作业最多两架机共担")
+    if any(len(uids) > 64 for uids in derived.values()):
+        _fail("每个作业最多64架机共担")
     derived = {jid: sorted(uids) for jid, uids in sorted(derived.items())}
     if owners is not None:
         _object(owners, "owners")
@@ -146,7 +146,7 @@ def _full_record(allocation):
             _fail("求解记录的作业索引重复或越界")
         region_numbers.add(number)
         participants = _indices(row.get("uavs"), len(uids), "solver_result.regions.uavs")
-        if len(participants) > 2:
+        if len(participants) > 64:
             _fail("原始求解记录的作业共担数量超限")
         owners[jids[number - 1]] = [uids[n - 1] for n in participants]
     if region_numbers != set(range(1, len(jids) + 1)):

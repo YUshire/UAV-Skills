@@ -118,6 +118,9 @@ def _prepared(request, candidate_limit=64):
         raw_mode = job.get("path_mode")
         if raw_mode is not None and raw_mode not in ("coverage", "boundary"):
             raise AtomicError("INVALID_ARGUMENT", "job.path_mode 须为 coverage 或 boundary", job_id=job["job_id"])
+        p_mode = job.get("partition_mode")
+        if p_mode is not None and p_mode not in ("auto", "grid", "perimeter", "strip", "sector"):
+            raise AtomicError("INVALID_ARGUMENT", "job.partition_mode 须为 auto/grid/perimeter/strip/sector", job_id=job["job_id"])
         job_laps = job.get("laps")
         if job_laps is None:
             job_laps = laps if (raw_mode == "boundary" or (raw_mode is None and job_type == "patrol")) else 1
@@ -714,21 +717,36 @@ def costs(request):
                   for candidate in kept]
         screening["task_feasibility"] = probes
         if not any(probe and probe["feasible"] for probe in probes):
-            altitude = _altitude_alternatives(prepared, kept, transfer_range)
-            screening["altitude_alternatives"] = altitude
-            best = altitude["items"][0] if altitude["feasible_count"] else None
-            job_name = prepared["jobs"][0].get("name", prepared["jobs"][0]["job_id"])
-            message = (f"按当前航高 {prepared['flight_alt']:g} m，没有候选机能完成"
-                       f" {job_name}。")
-            if best:
-                message += (f"可提高到 {best['altitude_m']:g} m：{best['uav_id']} 预计总航程"
-                            f" {best['total_range_m']:.0f} m、时间 {best['total_time_s']:.0f} s、"
-                            f"剩余电量 {best['battery_after']:.1f}%；提高航高后的识别能力"
-                            f"需设备规格或实测确认。")
-            else:
-                message += "提高到记录中的最大航高仍不可行。"
-            raise AtomicError("NO_FEASIBLE_ALLOCATION", message,
-                              candidate_screening=screening)
+            max_share = min(len(kept), 5) if not prepared["jobs"][0].get("fixed_uav") else 1
+            share_plausible = False
+            if max_share >= 2:
+                req_ws = prepared.get("requested_work_speed")
+                shared_ok = sum(
+                    1 for c, p in zip(kept, probes)
+                    if p and p["radius_ok"]
+                    and (p["transit_range_m"] + p["work_range_m"] / max_share) <= c["range_budget"] + 1e-6
+                    and (
+                        p["transit_range_m"] / c["planning_speed"]
+                        + (p["work_range_m"] / max_share) / (req_ws or c["planning_speed"])
+                    ) <= c["time_budget"] + 1e-6
+                )
+                share_plausible = shared_ok >= 2
+            if not share_plausible:
+                altitude = _altitude_alternatives(prepared, kept, transfer_range)
+                screening["altitude_alternatives"] = altitude
+                best = altitude["items"][0] if altitude["feasible_count"] else None
+                job_name = prepared["jobs"][0].get("name", prepared["jobs"][0]["job_id"])
+                message = (f"按当前航高 {prepared['flight_alt']:g} m，没有候选机能完成"
+                           f" {job_name}。")
+                if best:
+                    message += (f"可提高到 {best['altitude_m']:g} m：{best['uav_id']} 预计总航程"
+                                f" {best['total_range_m']:.0f} m、时间 {best['total_time_s']:.0f} s、"
+                                f"剩余电量 {best['battery_after']:.1f}%；提高航高后的识别能力"
+                                f"需设备规格或实测确认。")
+                else:
+                    message += "提高到记录中的最大航高仍不可行。"
+                raise AtomicError("NO_FEASIBLE_ALLOCATION", message,
+                                  candidate_screening=screening)
     elif kept and len(kept) == 1 and len(prepared["jobs"]) > 1 and any(job_path_mode(j) == "coverage" for j in prepared["jobs"]):
         probe = _multi_job_probe(prepared, kept[0], kept[0].get("planning_alt", prepared["flight_alt"]), transfer_range)
         if probe and not probe["feasible"]:
@@ -768,14 +786,9 @@ def costs(request):
         answer["costs"]["work_range_by_uav"][uid] = list(updated_work)
         answer["costs"]["work_time_by_uav"][uid] = list(answer["costs"]["work_time"])
     fixed = {job["job_id"]: job["fixed_uav"] for job in prepared["jobs"] if job.get("fixed_uav")}
-    # Circular boundary loops must stay with one aircraft to preserve the complete ring.
-    single = [job["job_id"] for job in prepared["jobs"]
-              if job["shape"] == "circle" and job_path_mode(job) == "boundary"]
     constraints = {}
     if fixed:
         constraints["fixed_assignments"] = fixed
-    if single:
-        constraints["single_owner_jobs"] = single
     task_types = sorted({job["task_type"] for job in prepared["jobs"]})
     output = {"status": "OK", "prepared": prepared, "prepared_digest": digest(prepared),
               "candidates": deepcopy(prepared["candidates"]),
@@ -850,6 +863,8 @@ def _validate_allocation(estimate, allocation):
           "求解场景固定约束不一致")
     _same(set(scenario.get("single_owner_jobs", [])), {jids.index(jid) + 1 for jid in single}, "求解场景单机约束不一致")
     _same(scenario.get("required_drones"), constraints.get("required_drones"), "求解场景实际出动数约束不一致")
+    _same(scenario.get("collaboration_mode"), constraints.get("collaboration_mode"), "求解场景协同模式不一致")
+    _same(scenario.get("max_uavs_per_job"), constraints.get("max_uavs_per_job"), "求解场景单任务最大机数不一致")
     allowed = require(constraints.get("allowed_assignments", {}), "allowed_assignments", dict)
     for jid, who in allowed.items():
         if (jid not in jids or not isinstance(who, list)
@@ -881,6 +896,36 @@ def _zones(jobs, owners):
             zone["label"] = "整区"
             answer[(job["job_id"], who[0])] = zone
             continue
+        mode = job_path_mode(job)
+        if mode == "boundary":
+            for idx, uid in enumerate(who):
+                zone = deepcopy(job)
+                zone.update(
+                    partition_kind="boundary_segment",
+                    part_index=idx,
+                    part_count=len(who),
+                    label=f"边界段{idx + 1}/{len(who)}",
+                )
+                answer[(job["job_id"], uid)] = zone
+            continue
+        if job["shape"] == "circle":
+            pm = job.get("partition_mode") or "auto"
+            if pm != "grid":
+                # Small circle with fewer parallel lanes than UAVs: use radial sectors instead of slicing 1 diameter line.
+                lane = job.get("search_lane_m") or 2.0
+                degenerate_strip = pm == "auto" and math.ceil(2.0 * job["radius"] / lane) < len(who)
+                pkind = "circle_sector" if (pm == "sector" or degenerate_strip) else "circle_strip"
+                prefix = "扇区" if pkind == "circle_sector" else "圆内分片"
+                for idx, uid in enumerate(who):
+                    zone = deepcopy(job)
+                    zone.update(
+                        partition_kind=pkind,
+                        part_index=idx,
+                        part_count=len(who),
+                        label=f"{prefix}{idx + 1}/{len(who)}",
+                    )
+                    answer[(job["job_id"], uid)] = zone
+                continue
         side = 2 * job["radius"] if job["shape"] == "circle" else None
         region = {"shape": "rectangle", "center_longitude": job["center"][0], "center_latitude": job["center"][1],
                   "length_m": side or job["length"], "width_m": side or job["width"]}
@@ -936,9 +981,6 @@ def build(request):
         supplied_jobs = (sorted(supplied["job_ids"], key=lambda jid: job_order[jid])
                          if prepared["ordered"] else list(supplied["job_ids"]))
         ordered = [zones[(jid, uid)] for jid in supplied_jobs]
-        if any(jobs[jid]["shape"] == "circle" and job_path_mode(jobs[jid]) == "boundary"
-               and len(allocation["owners"][jid]) != 1 for jid in supplied_jobs):
-            raise AtomicError("ALLOCATION_EVIDENCE_MISMATCH", "圆形边界不能分区后代替完整圆周")
         origin = candidate["origin"]
         speed = candidate["planning_speed"]
         cand_fov = candidate_fov_deg(candidate, prepared["jobs"][0].get("fov_deg") or 89.0)

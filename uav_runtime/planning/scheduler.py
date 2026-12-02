@@ -53,6 +53,12 @@ def validate_scenario(data):
         raise ValueError(
             "required_drones must be null, -1, or an integer within the candidate fleet"
         )
+    max_per_job = data.get("max_uavs_per_job")
+    if max_per_job is not None and (type(max_per_job) is not int or not 1 <= max_per_job <= 64):
+        raise ValueError("max_uavs_per_job must be an integer from 1 to 64")
+    collab_mode = data.get("collaboration_mode")
+    if collab_mode is not None and collab_mode not in ("parallel", "relay"):
+        raise ValueError("collaboration_mode must be parallel or relay")
     single = data.get("single_owner_jobs", [])
     if (
         not isinstance(single, list)
@@ -153,8 +159,9 @@ def verify_result(data, result):
             if data.get("fixed_assignments", {}).get(str(j), uid) != uid:
                 raise ValueError("fixed assignment violation")
             owners[j].append(uid)
-    if any(not who or len(who) > 2 for who in owners.values()):
-        raise ValueError("incomplete job coverage or more than two owners")
+    max_owners = min(data["M"], max(1, int(data.get("max_uavs_per_job", 5))))
+    if any(not who or len(who) > max_owners for who in owners.values()):
+        raise ValueError("incomplete job coverage or too many owners")
     active_count = sum(len(row["route_nodes"]) > 1 for row in result["uavs"])
     new_reserves = sum(
         row["id"] in data.get("new_reserve_indices", []) and len(row["route_nodes"]) > 1

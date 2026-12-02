@@ -33,8 +33,16 @@ def prepare_candidates(data):
     from .atomic.selection import compute as select
     require(data, 'input', dict)
     spatial_fields = {'center_lon', 'center_lat', 'radius_m', 'job_radius_m'}
-    if set(data) - ({'uav_ids', 'exclude_uavs', 'payload', 'flight_alt'} | spatial_fields):
+    filter_sort_fields = {'uav_model', 'takeoff_mode', 'uav_series', 'sort_by', 'top_k'}
+    if set(data) - ({'uav_ids', 'exclude_uavs', 'payload', 'flight_alt'} | spatial_fields | filter_sort_fields):
         raise AtomicError('INVALID_ARGUMENT', '候选查询含不支持的字段')
+    sort_by = data.get('sort_by')
+    valid_sorts = {'dist_m', 'battery_level', 'max_endurance', 'max_altitude', 'cruise_speed', 'range_budget'}
+    if sort_by is not None and (not isinstance(sort_by, str) or sort_by not in valid_sorts):
+        raise AtomicError('INVALID_ARGUMENT', 'sort_by 须为 dist_m/battery_level/max_endurance/max_altitude/cruise_speed/range_budget')
+    top_k = data.get('top_k')
+    if top_k is not None and (type(top_k) is not int or not 1 <= top_k <= 64):
+        raise AtomicError('INVALID_ARGUMENT', 'top_k 须为 1..64 的整数')
     explicit_alt = data.get('flight_alt') is not None
     altitude = number(data['flight_alt'], 'flight_alt', True) if explicit_alt else DEFAULT_REF_ALT_M
     has_lon, has_lat = 'center_lon' in data, 'center_lat' in data
@@ -47,6 +55,8 @@ def prepare_candidates(data):
         raise AtomicError('INVALID_ARGUMENT', 'job_radius_m 不能为负')
     if radius is not None and center is None:
         raise AtomicError('INVALID_ARGUMENT', 'radius_m 需要同时提供 center_lon/center_lat')
+    if sort_by == 'dist_m' and center is None:
+        raise AtomicError('INVALID_ARGUMENT', '按 dist_m 排序需要同时提供 center_lon/center_lat')
     spatial_query = center is not None and not data.get('uav_ids')
     max_range = None
     bbox = None
@@ -102,7 +112,7 @@ def prepare_candidates(data):
         if not fleet:
             raise AtomicError('NO_CANDIDATE', '附近预筛范围内没有机队记录',
                               spatial_filter=spatial_filter)
-    selection_input = {key: value for key, value in data.items() if key not in spatial_fields}
+    selection_input = {key: value for key, value in data.items() if key not in (spatial_fields | {'sort_by', 'top_k'})}
     if not explicit_alt:
         selection_input.pop('flight_alt', None)
     selected = select(dict(selection_input, fleet=fleet, **({'flight_alt': altitude} if explicit_alt else {})))
@@ -176,22 +186,75 @@ def prepare_candidates(data):
                               coordinate_filter=coordinate_filter, excluded=excluded,
                               available_candidates=in_range, available_count=len(in_range))
         candidates = in_range
-    candidates_top, reachable_lb_count = _candidate_briefs(candidates, center)
+    matched_before_top_k = len(candidates)
+    if center is not None:
+        for row in candidates:
+            origin = row.get('origin') or {}
+            if 'longitude' in origin and 'latitude' in origin:
+                dist = direct_route((origin['longitude'], origin['latitude']),
+                                    (center[0], center[1]), 1.0, points=0)['one_way_distance']
+                mfr = row.get('max_flight_radius')
+                rb = row.get('range_budget')
+                radius_ok = (mfr is None) or (dist <= mfr + 1e-6)
+                range_ok = isinstance(rb, (int, float)) and (2.0 * dist <= rb + 1e-6)
+                row['_dist_m'] = dist
+                row['_radius_ok'] = radius_ok
+                row['_range_ok'] = range_ok
+                row['_reachable_lb'] = radius_ok and range_ok
+            else:
+                row['_dist_m'] = float('inf')
+                row['_reachable_lb'] = False
+    if sort_by is not None:
+        def _sort_key(row):
+            primary = (not row.get('_reachable_lb', False)) if center is not None else False
+            if sort_by == 'dist_m':
+                sec = row.get('_dist_m', float('inf'))
+            else:
+                val = row.get(sort_by)
+                sec = -(float(val) if isinstance(val, (int, float)) else -float('inf'))
+            return (primary, sec, row.get('_dist_m', 0.0), -(row.get('range_budget') or 0.0), row['uav_id'])
+
+        candidates.sort(key=_sort_key)
+    if top_k is not None and not data.get('uav_ids'):
+        if center is not None:
+            reachable_pool = [row for row in candidates if row.get('_reachable_lb')]
+            if len(reachable_pool) >= top_k:
+                candidates = reachable_pool[:top_k]
+            elif reachable_pool:
+                candidates = reachable_pool
+            else:
+                candidates = candidates[:top_k]
+        else:
+            candidates = candidates[:top_k]
+    brief_limit = max(15, top_k or 15)
+    candidates_top, reachable_lb_count = _candidate_briefs(
+        candidates, center, limit=brief_limit, preserve_order=(sort_by is not None)
+    )
+    for row in candidates:
+        for tmp_key in ('_dist_m', '_radius_ok', '_range_ok', '_reachable_lb'):
+            row.pop(tmp_key, None)
+    summary = {'candidate_count': len(candidates),
+               'excluded_count': len(excluded),
+               'reachable_lb_count': reachable_lb_count,
+               'candidates_top': candidates_top,
+               'bbox_input_count': bbox_input_count if spatial_filter else None,
+               'circle_excluded_count': circle_excluded,
+               'coordinate_filter': coordinate_filter,
+               'flight_alt': altitude,
+               'spatial_filter': spatial_filter}
+    if sort_by is not None or top_k is not None:
+        summary['matched_before_top_k'] = matched_before_top_k
+        if sort_by is not None:
+            summary['sort_by'] = sort_by
+        if top_k is not None:
+            summary['top_k'] = top_k
     return {'candidates': candidates, 'excluded': excluded, 'flight_alt': altitude,
             'reserve_battery_percent': selected['reserve_battery_percent'],
             'source': 'configured_readonly_snapshot', 'submitted': False,
-            '_summary': {'candidate_count': len(candidates),
-                         'excluded_count': len(excluded),
-                         'reachable_lb_count': reachable_lb_count,
-                         'candidates_top': candidates_top,
-                         'bbox_input_count': bbox_input_count if spatial_filter else None,
-                         'circle_excluded_count': circle_excluded,
-                         'coordinate_filter': coordinate_filter,
-                         'flight_alt': altitude,
-                         'spatial_filter': spatial_filter}}
+            '_summary': summary}
 
 
-def _candidate_briefs(candidates, center, limit=15):
+def _candidate_briefs(candidates, center, limit=15, preserve_order=False):
     """Build compact, reachability-ranked candidate summaries to avoid large artifact reads."""
     items = []
     for row in candidates:
@@ -201,18 +264,25 @@ def _candidate_briefs(candidates, center, limit=15):
         mfr = row.get('max_flight_radius')
         brief = {
             'uav_id': row['uav_id'],
+            'uav_model': row.get('uav_model'),
+            'uav_series': row.get('uav_series'),
+            'takeoff_mode': row.get('takeoff_mode'),
             'payload': row.get('payload_status'),
             'max_endurance_min': row.get('max_endurance'),
+            'max_altitude_m': row.get('max_altitude'),
+            'cruise_speed_mps': row.get('cruise_speed'),
             'battery_pct': row.get('battery_level'),
             'max_flight_radius_m': mfr,
             'range_budget_m': round(rb, 1) if isinstance(rb, (int, float)) else rb,
             'time_budget_s': round(tb, 1) if isinstance(tb, (int, float)) else tb,
         }
         if center is not None and 'longitude' in origin and 'latitude' in origin:
-            dist = direct_route((origin['longitude'], origin['latitude']),
-                                (center[0], center[1]), 1.0, points=0)['one_way_distance']
-            radius_ok = (mfr is None) or (dist <= mfr + 1e-6)
-            range_ok = isinstance(rb, (int, float)) and (2.0 * dist <= rb + 1e-6)
+            dist = row.get('_dist_m')
+            if dist is None:
+                dist = direct_route((origin['longitude'], origin['latitude']),
+                                    (center[0], center[1]), 1.0, points=0)['one_way_distance']
+            radius_ok = row['_radius_ok'] if '_radius_ok' in row else ((mfr is None) or (dist <= mfr + 1e-6))
+            range_ok = row['_range_ok'] if '_range_ok' in row else (isinstance(rb, (int, float)) and (2.0 * dist <= rb + 1e-6))
             brief['dist_m'] = round(dist, 1)
             brief['radius_ok'] = radius_ok
             brief['range_ok'] = range_ok
@@ -223,12 +293,14 @@ def _candidate_briefs(candidates, center, limit=15):
                 brief['origin'] = [round(origin['longitude'], 6), round(origin['latitude'], 6)]
         items.append(brief)
     if center is not None:
-        items.sort(key=lambda x: (not x.get('reachable_lb', False),
-                                  x.get('dist_m', float('inf')),
-                                  -(x.get('max_endurance_min') or 0)))
+        if not preserve_order:
+            items.sort(key=lambda x: (not x.get('reachable_lb', False),
+                                      x.get('dist_m', float('inf')),
+                                      -(x.get('max_endurance_min') or 0)))
         reachable_lb_count = sum(1 for x in items if x.get('reachable_lb'))
     else:
-        items.sort(key=lambda x: -(x.get('range_budget_m') or 0))
+        if not preserve_order:
+            items.sort(key=lambda x: -(x.get('range_budget_m') or 0))
         reachable_lb_count = None
     return items[:limit], reachable_lb_count
 
@@ -251,7 +323,7 @@ def resolve_jobs(data):
         for label in set([name] + [part.strip() for part in (alias or '').split(';') if part.strip()]):
             indexed.setdefault(label, []).append(row)
     allowed = {'job_id', 'name', 'place', 'center_lon', 'center_lat', 'shape', 'radius', 'length', 'width', 'uav_id',
-               'task_type', 'path_mode', 'entry_side', 'direction', 'laps', 'search_timeout'}
+               'task_type', 'path_mode', 'partition_mode', 'entry_side', 'direction', 'laps', 'search_timeout'}
     jobs, seen = [], set()
     for i, item in enumerate(raw_jobs, 1):
         require(item, 'jobs[]', dict)
@@ -275,18 +347,20 @@ def resolve_jobs(data):
         name = item.get('name', place or jid)
         if not isinstance(name, str) or not name.strip():
             raise AtomicError('INVALID_ARGUMENT', 'name须为非空字符串')
-        shape = item.get('shape') or (row or {}).get('region_shape')
+        user_shaped = 'shape' in item and item.get('shape') is not None
+        shape = item.get('shape') if user_shaped else (row or {}).get('region_shape')
         if shape not in ('rectangle', 'circle'):
             raise AtomicError('MISSING_PARAMETER' if not shape else 'INVALID_ARGUMENT',
                               '区域需要rectangle或circle及明确尺寸', job_id=jid)
         sizes = {}
         if shape == 'circle':
-            if 'radius' not in item:
+            if item.get('radius') is None:
                 raise AtomicError('MISSING_PARAMETER', '圆形区域需要用户给出radius', job_id=jid)
             sizes['radius'] = number(item['radius'], 'radius', True)
         else:
             for field, registry in [('length', 'region_length_m'), ('width', 'region_width_m')]:
-                value = item[field] if field in item else (row or {}).get(registry)
+                # Explicit user-specified shape must supply its own dimensions; never silently reuse registry size.
+                value = item.get(field) if user_shaped else (item[field] if field in item else (row or {}).get(registry))
                 if value is None:
                     raise AtomicError('MISSING_PARAMETER', '矩形区域缺少' + field, job_id=jid)
                 sizes[field] = number(value, field, True)
@@ -327,6 +401,11 @@ def resolve_jobs(data):
             if path_mode not in ('coverage', 'boundary'):
                 raise AtomicError('INVALID_ARGUMENT', 'path_mode 须为 coverage 或 boundary', job_id=jid)
             step['path_mode'] = path_mode
+        partition_mode = item.get('partition_mode')
+        if partition_mode is not None:
+            if partition_mode not in ('auto', 'grid', 'perimeter', 'strip', 'sector'):
+                raise AtomicError('INVALID_ARGUMENT', 'partition_mode 须为 auto/grid/perimeter/strip/sector', job_id=jid)
+            step['partition_mode'] = partition_mode
         entry_side = item.get('entry_side')
         if entry_side is not None:
             if entry_side not in ('south', 'north', 'east', 'west'):

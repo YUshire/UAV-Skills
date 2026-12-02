@@ -14,10 +14,23 @@ def _ids(value, name):
     return value
 
 
+def _str_filter(value, name):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value.strip():
+            raise AtomicError("INVALID_ARGUMENT", f"{name} 须为非空字符串或非空字符串数组")
+        return {value.strip().casefold()}
+    require(value, name, list)
+    if not value or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise AtomicError("INVALID_ARGUMENT", f"{name} 须为非空字符串或非空字符串数组")
+    return {item.strip().casefold() for item in value}
+
+
 def compute(data):
     """给定机队记录和筛选条件，返回候选机及预算。"""
     require(data, "input", dict)
-    if set(data) - {"fleet", "uav_ids", "exclude_uavs", "payload", "flight_alt"}:
+    if set(data) - {"fleet", "uav_ids", "exclude_uavs", "payload", "flight_alt", "uav_model", "takeoff_mode", "uav_series"}:
         raise AtomicError("INVALID_ARGUMENT", "筛选输入含不支持的字段")
     fleet = require(required(data, "fleet"), "fleet", list)
     records = {}
@@ -30,6 +43,9 @@ def compute(data):
     requested = _ids(data.get("uav_ids", []), "uav_ids")
     excluded_ids = set(_ids(data.get("exclude_uavs", []), "exclude_uavs"))
     payload = _ids(data.get("payload", []), "payload")
+    model_filter = _str_filter(data.get("uav_model"), "uav_model")
+    takeoff_filter = _str_filter(data.get("takeoff_mode"), "takeoff_mode")
+    series_filter = _str_filter(data.get("uav_series"), "uav_series")
     explicit_alt = data.get("flight_alt") is not None
     altitude = finite(data["flight_alt"], "flight_alt", positive=True) if explicit_alt else DEFAULT_REF_ALT_M
     candidates, excluded = [], []
@@ -78,6 +94,12 @@ def compute(data):
                 reasons.append("载荷记录无效")
             else:
                 reasons.extend(f"缺少载荷：{item}" for item in payload if item not in installed)
+            if model_filter and str(row.get("uav_model") or "").strip().casefold() not in model_filter:
+                reasons.append("机型不匹配")
+            if takeoff_filter and str(row.get("takeoff_mode") or "").strip().casefold() not in takeoff_filter:
+                reasons.append("起降模式不匹配")
+            if series_filter and str(row.get("uav_series") or "").strip().casefold() not in series_filter:
+                reasons.append("机型系列不匹配")
             try:
                 origin = require(row.get("origin"), "origin", dict)
                 lon = finite(origin.get("longitude"), "origin.longitude")

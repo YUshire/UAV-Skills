@@ -120,5 +120,41 @@ class AreaSummaryTests(unittest.TestCase):
         self.assertFalse(result["map_used"])
 
 
+class StdoutOverflowTests(unittest.TestCase):
+    def test_normal_payload_is_untouched(self):
+        from uav_runtime.atomic.common import compact_stdout_payload
+        payload = {"status": "OK", "summary": {"participants": [{"uav_id": "UAV-001", "actions": [{"cmd": "arm"}]}]}}
+        out = compact_stdout_payload(payload, max_chars=9600)
+        self.assertEqual(out, payload)
+        self.assertNotIn("actions_file", out["summary"])
+
+    def test_oversized_payload_offloads_actions_under_shell_limit(self):
+        from pathlib import Path
+        from uav_runtime.atomic.common import compact_stdout_payload
+        big_actions = [{"cmd": "patrol_move", "step_id": i, "params": {"waypoints": {"count": 100}}} for i in range(1, 32)]
+        payload = {
+            "status": "OK",
+            "summary": {
+                "participants": [
+                    {"uav_id": f"UAV-00{i}", "jobs": [f"J{i}"], "actions": deepcopy(big_actions)}
+                    for i in range(1, 6)
+                ]
+            },
+        }
+        out = compact_stdout_payload(payload, max_chars=9600)
+        encoded = json.dumps(out, ensure_ascii=False, separators=(",", ":"))
+        self.assertLess(len(encoded), 9600)
+        af = Path(out["summary"]["actions_file"])
+        try:
+            self.assertTrue(af.is_file())
+            raw_af = af.read_text(encoding="utf-8")
+            self.assertLess(len(raw_af), 16000)
+            loaded = json.loads(raw_af)
+            self.assertEqual(sorted(loaded.keys()), [f"UAV-00{i}" for i in range(1, 6)])
+            self.assertEqual(len(loaded["UAV-001"]), 31)
+        finally:
+            af.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main()

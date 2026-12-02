@@ -60,8 +60,8 @@ def validate(request):
     nodes, indexed = [], {}
     for item in raw:
         require(item, "node", dict)
-        if set(item) - {"id", "action", "uav_id", "job", "params", "join"}:
-            _invalid("节点含不支持的字段", fields=sorted(set(item) - {"id", "action", "uav_id", "job", "params", "join"}))
+        if set(item) - {"id", "action", "uav_id", "job", "params", "join", "actor_mode"}:
+            _invalid("节点含不支持的字段", fields=sorted(set(item) - {"id", "action", "uav_id", "job", "params", "join", "actor_mode"}))
         node = deepcopy(item)
         nid = required(node, "id")
         if not isinstance(nid, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", nid) or nid in indexed:
@@ -71,16 +71,20 @@ def validate(request):
             _invalid("不支持的规划动作", node_id=nid, action=action)
         if "uav_id" in node and (not isinstance(node["uav_id"], str) or not node["uav_id"].strip()):
             _invalid("uav_id须为非空机号", node_id=nid)
+        if "actor_mode" in node and node["actor_mode"] != "discoverer":
+            _invalid("actor_mode仅支持discoverer", node_id=nid)
         node.setdefault("join", "all")
         if node["join"] not in ("all", "any"):
             _invalid("join须为all或any", node_id=nid)
         params = require(node.setdefault("params", {}), "params", dict)
         permitted_params = {"duration_s", "target", "targets", "mode", "description", "until_step",
-                            "lon", "lat", "longitude", "latitude"}
+                            "lon", "lat", "longitude", "latitude", "stop_condition"}
         if set(params) - permitted_params:
             _invalid("步骤参数尚未支持，不能忽略用户要求", node_id=nid, fields=sorted(set(params) - permitted_params))
         if "duration_s" in params:
             finite(params["duration_s"], "duration_s", True)
+        if "stop_condition" in params and (not isinstance(params["stop_condition"], str) or not params["stop_condition"].strip()):
+            _invalid("stop_condition须为非空字符串", node_id=nid)
         for coord_k in ("lon", "lat", "longitude", "latitude"):
             if coord_k in params:
                 finite(params[coord_k], coord_k)
@@ -90,13 +94,15 @@ def validate(request):
             job = require(required(node, "job"), "job", dict)
             if any(key in job for key in ("job_id", "uav_id", "task_type")):
                 _invalid("作业身份、机号和类型须在节点层指定", node_id=nid)
+            if "partition_mode" in job and job["partition_mode"] not in ("auto", "grid", "perimeter", "strip", "sector"):
+                _invalid("partition_mode须为auto/grid/perimeter/strip/sector", node_id=nid)
             if "duration_s" in params:
                 _invalid("区域任务的时限应写入job.search_timeout，巡逻用job.laps", node_id=nid)
             if "center_from" in job:
                 ref = job["center_from"]
                 if not isinstance(ref, dict) or set(ref) != {"from_step", "field"}:
                     _invalid("center_from须为动态目标位置引用", node_id=nid)
-                if set(job) - {"center_from", "shape", "radius", "length", "width", "name", "path_mode", "entry_side", "direction", "laps", "search_timeout"}:
+                if set(job) - {"center_from", "shape", "radius", "length", "width", "name", "path_mode", "partition_mode", "entry_side", "direction", "laps", "search_timeout"}:
                     _invalid("动态区域含不支持或冲突的字段", node_id=nid)
                 shape = job.get("shape")
                 if shape not in ("circle", "rectangle"):
@@ -188,6 +194,10 @@ def scenarios(graph, observed=None):
     event_sources = {e["from"] for e in graph["edges"] if e["on"] in EVENTS}
     event_sources.update(r["from_step"] for node in graph["nodes"] for r in references(node))
     event_sources.update(observed)
+    outgoing_events = {}
+    for e in graph["edges"]:
+        if e["on"] in EVENTS:
+            outgoing_events.setdefault(e["from"], set()).add(e["on"])
     variants = [{"events": {}, "active": []}]
     for nid in graph["order"]:
         next_variants = []
@@ -203,7 +213,14 @@ def scenarios(graph, observed=None):
                     continue
                 next_variants.append(variant)
                 continue
-            choices = [observed[nid]] if nid in observed else (EVENTS if nid in event_sources else [None])
+            if nid in observed:
+                choices = [observed[nid]]
+            elif nid in event_sources:
+                # Collapse timeout into not_found unless an edge explicitly distinguishes them.
+                out_ev = outgoing_events.get(nid, set())
+                choices = EVENTS if ("not_found" in out_ev or "timeout" in out_ev) else ("found", "not_found")
+            else:
+                choices = [None]
             for event in choices:
                 events = dict(variant["events"])
                 if event is not None:
