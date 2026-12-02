@@ -16,7 +16,7 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/mission-orchestration/scr
 - `costs`：`transfer_range`/`transfer_time`（每机 `(N+1)×(N+1)` 矩阵，0 为基地，1..N 对应 `jobs`，不可达弧可为 `null` 但须由 `reachable` 排除）、`work_range`/`work_time`（N 项向量）、`reachable`（每机可达 `job_id` 数组）。
 - 可选 `groups`（代替顶层 `jobs`/`costs`）：`[{group_id,jobs,costs,candidates?}]`，每机至多属一组。
 - 可选 `constraints` / `extra_constraints`（`extra_constraints` 与 `constraints` 自动安全合并，保留已有约束不覆盖）：
-  - `fixed_assignments:{job_id:uav_id}`（独占）、`allowed_assignments:{job_id:[uav_id]}`（允许候选集）、`single_owner_jobs:[job_id]`（单机负责）、`required_drones:N`（恰好 N 架实际作业）。未限定独占的作业最多两机共担。
+  - `fixed_assignments:{job_id:uav_id}`（独占）、`allowed_assignments:{job_id:[uav_id]}`（允许候选集）、`single_owner_jobs:[job_id]`（单机负责）、`required_drones:N`（恰好 N 架实际作业）、`collaboration_mode:"parallel"|"relay"`（同步并发或交替接力，默认 `parallel`）、`max_uavs_per_job:1..64`（单作业最大共担机数，默认 `5`）。未限定独占的作业默认支持 1..5 架按 `1/k` 均分共担。
 - 可选 `solver_options`：`time_limit_sec`（默认 20，上限 120）、`weights`（`makespan,total_range,total_wait,uav_count`）。
 
 ## 输出与失败

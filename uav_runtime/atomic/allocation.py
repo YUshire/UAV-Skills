@@ -214,40 +214,46 @@ def _infeasibility_diagnosis(scenario, uids, jids):
                     "message": (f"{uids[0]} 单机连续完成 {'→'.join(jids)} 往返总航程约 {seq_r:.1f} m"
                                 f"（预算 {rb:.1f} m）、总耗时约 {seq_t:.1f} s（预算 {tb:.1f} s），超出单趟可用预算。"),
                 }
-    if scenario.get("required_drones") != len(uids):
+    if scenario.get("required_drones") != len(uids) or scenario.get("collaboration_mode") == "relay":
         return {}
     eligible = scenario["eligible_uavs"]
+    max_per_job = min(len(uids), int(scenario.get("max_uavs_per_job", 5)))
     violations = []
-    for job, pair in eligible.items():
+    for job, group in eligible.items():
         j = int(job)
-        if (len(pair) != 2 or j in scenario["single_owner_jobs"]
+        if (not 2 <= len(group) <= max_per_job or j in scenario["single_owner_jobs"]
                 or job in scenario["fixed_assignments"]):
             continue
         # shortcut: no multi-job route bounds; extend only with a proven bound.
-        if any(sum(i in ids for ids in eligible.values()) != 1 for i in pair):
+        if any(sum(i in ids for ids in eligible.values()) != 1 for i in group):
             continue
-        for i, other in (pair, pair[::-1]):
-            row, peer = scenario["uavs"][i - 1], scenario["uavs"][other - 1]
+        k = len(group)
+        for i in group:
+            peers = [o for o in group if o != i]
+            row = scenario["uavs"][i - 1]
             arrival = row["transfer_time"][0][j]
-            peer_arrival = peer["transfer_time"][0][j]
-            work = row["patrol_time_base"][j] / 2
+            peer_arrival = max(scenario["uavs"][o - 1]["transfer_time"][0][j] for o in peers)
+            work = row["patrol_time_base"][j] / k
             wait = max(0.0, peer_arrival + scenario["epsilon"] - work - arrival)
             minimum = arrival + wait + work + row["transfer_time"][j][0]
             budget = row["max_endurance"]
             if minimum > budget + 1e-6:
-                violations.append({"job_id": jids[j - 1], "uav_id": uids[i - 1],
-                                   "peer_uav_id": uids[other - 1],
-                                   "arrival_lower_bound_s": arrival,
-                                   "peer_arrival_lower_bound_s": peer_arrival,
-                                   "shared_work_time_s": work, "waiting_lower_bound_s": wait,
-                                   "return_time_s": row["transfer_time"][j][0],
-                                   "required_time_lower_bound_s": minimum,
-                                   "time_budget_s": budget, "excess_s": minimum - budget})
+                item = {"job_id": jids[j - 1], "uav_id": uids[i - 1],
+                        "peer_uav_id": uids[peers[0] - 1],
+                        "arrival_lower_bound_s": arrival,
+                        "peer_arrival_lower_bound_s": peer_arrival,
+                        "shared_work_time_s": work, "waiting_lower_bound_s": wait,
+                        "return_time_s": row["transfer_time"][j][0],
+                        "required_time_lower_bound_s": minimum,
+                        "time_budget_s": budget, "excess_s": minimum - budget}
+                if len(peers) > 1:
+                    item["peer_uav_ids"] = [uids[o - 1] for o in peers]
+                violations.append(item)
     if not violations:
         return {}
     return {"binding_constraint": "SHARED_JOB_TIME_BUDGET",
-            "scope": "forced_pair_single_job_necessary_bound",
-            "message": "指定出动数量使这两架机必须共担唯一作业；满足作业时段重叠的等待与返航时间下界超过预算。",
+            "scope": "forced_group_single_job_necessary_bound" if max(len(g) for g in eligible.values()) > 2 else "forced_pair_single_job_necessary_bound",
+            "message": "指定出动数量使这些机必须共担唯一作业；满足作业时段重叠的等待与返航时间下界超过预算。",
             "violations": violations}
 
 
@@ -311,12 +317,16 @@ def compute(data):
                      "transfer_range": _matrix(distances[uid], jids, reachable, f"transfer_range.{uid}"),
                      "transfer_time": _matrix(times[uid], jids, reachable, f"transfer_time.{uid}"),
                      "patrol_range_base": uav_work_range, "patrol_time_base": base_time})
+    allowed_constraint_keys = {
+        "fixed_assignments", "required_drones", "single_owner_jobs",
+        "allowed_assignments", "collaboration_mode", "max_uavs_per_job",
+    }
     constraints = deepcopy(require(data.get("constraints", {}), "constraints", dict))
-    if set(constraints) - {"fixed_assignments", "required_drones", "single_owner_jobs", "allowed_assignments"}:
+    if set(constraints) - allowed_constraint_keys:
         raise AtomicError("INVALID_ARGUMENT", "constraints 含不支持的字段")
     if "extra_constraints" in data and data["extra_constraints"] is not None:
         extra = require(data["extra_constraints"], "extra_constraints", dict)
-        if set(extra) - {"fixed_assignments", "required_drones", "single_owner_jobs", "allowed_assignments"}:
+        if set(extra) - allowed_constraint_keys:
             raise AtomicError("INVALID_ARGUMENT", "extra_constraints 含不支持的字段")
         if "fixed_assignments" in extra:
             extra_fixed = require(extra["fixed_assignments"], "extra_constraints.fixed_assignments", dict)
@@ -341,10 +351,11 @@ def compute(data):
                     base_allowed[jid] = [u for u in base_allowed[jid] if u in who]
                 else:
                     base_allowed[jid] = list(who)
-        if "required_drones" in extra:
-            if "required_drones" in constraints and constraints["required_drones"] != extra["required_drones"]:
-                raise AtomicError("INVALID_ARGUMENT", "extra_constraints.required_drones 与已有约束冲突")
-            constraints["required_drones"] = extra["required_drones"]
+        for scalar_key in ("required_drones", "collaboration_mode", "max_uavs_per_job"):
+            if scalar_key in extra:
+                if scalar_key in constraints and constraints[scalar_key] != extra[scalar_key]:
+                    raise AtomicError("INVALID_ARGUMENT", f"extra_constraints.{scalar_key} 与已有约束冲突")
+                constraints[scalar_key] = extra[scalar_key]
     allowed = require(constraints.get("allowed_assignments", {}), "allowed_assignments", dict)
     for jid, allowed_uids in allowed.items():
         if not isinstance(jid, str) or jid not in jids:
@@ -377,6 +388,12 @@ def compute(data):
             raise AtomicError("INVALID_ARGUMENT", "required_drones 须为正整数")
         if required_count > m:
             raise AtomicError("NO_FEASIBLE_ALLOCATION", "候选机数量少于要求的实际出动架数")
+    collab_mode = constraints.get("collaboration_mode")
+    if collab_mode is not None and collab_mode not in ("parallel", "relay"):
+        raise AtomicError("INVALID_ARGUMENT", "collaboration_mode 须为 parallel 或 relay")
+    max_per_job = constraints.get("max_uavs_per_job")
+    if max_per_job is not None and (type(max_per_job) is not int or not 1 <= max_per_job <= 64):
+        raise AtomicError("INVALID_ARGUMENT", "max_uavs_per_job 须为 1..64 的整数")
     options = require(data.get("solver_options", {}), "solver_options", dict)
     if set(options) - {"time_limit_sec", "weights"}:
         raise AtomicError("INVALID_ARGUMENT", "solver_options 含不支持的字段")
@@ -396,6 +413,10 @@ def compute(data):
                 "single_owner_jobs": [jids.index(jid) + 1 for jid in single]}
     if required_count is not None:
         scenario["required_drones"] = required_count
+    if collab_mode is not None:
+        scenario["collaboration_mode"] = collab_mode
+    if max_per_job is not None:
+        scenario["max_uavs_per_job"] = max_per_job
     if groups is not None:
         scenario["job_groups"] = {str(jids.index(jid) + 1): group["group_id"]
                                   for group in groups for jid in group["job_ids"]}

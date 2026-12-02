@@ -2,7 +2,7 @@
 import math
 from types import SimpleNamespace
 
-from uav_runtime.area_route import LocalFrame, query_area
+from uav_runtime.area_route import LocalFrame, query_area, query_partitioned_area
 from uav_runtime.direct_path import direct_route
 
 
@@ -80,7 +80,7 @@ def region_route(area, altitude, task_type, lane=None):
     # Only autonomous box search (task_type=search, mode=coverage) uses an axis-aligned
     # bounding square for fuel_explore. Circular coverage patrol (task_type=patrol,
     # mode=coverage) and all boundary loops preserve true circle geometry.
-    if task_type == "search" and mode == "coverage" and area["shape"] == "circle":
+    if task_type == "search" and mode == "coverage" and area["shape"] == "circle" and not area.get("partition_kind"):
         side = 2 * area["radius"]
         area = {**area, "shape": "rectangle", "length": side, "width": side}
     center = area["center"]
@@ -107,6 +107,14 @@ def region_route(area, altitude, task_type, lane=None):
                            start_lat=start[1] if start is not None else None,
                            entry_side=entry_side,
                            direction=direction)
+    if area.get("partition_kind"):
+        return query_partitioned_area(
+            args,
+            area["part_index"],
+            area["part_count"],
+            area["partition_kind"],
+            laps=area.get("laps", 1),
+        )
     return query_area(args)
 
 
@@ -225,6 +233,16 @@ def build_steps(prepared, ordered, origin, altitude, timeout, work_speed=None, i
             lane = zone.get("search_lane_m")
         route = region_route(zone, altitude, task_type, lane)
         waypoints = route["waypoints"]
+        pkind = zone.get("partition_kind")
+        if (mode == "boundary" and not pkind and not zone.get("entry_side")
+                and len(waypoints) >= 2 and lon_lat(waypoints[0]) == lon_lat(waypoints[-1])):
+            # Unanchored closed boundary: enter at the ring vertex closest to approach position.
+            ring = waypoints[:-1]
+            cos_lat = math.cos(math.radians(previous[1]))
+            best = min(range(len(ring)),
+                       key=lambda i: ((ring[i]["longitude"] - previous[0]) * cos_lat) ** 2
+                       + (ring[i]["latitude"] - previous[1]) ** 2)
+            waypoints = ring[best:] + ring[:best] + [ring[best]]
         transfer = direct_route(previous, lon_lat(waypoints[0]), altitude)
         transit_range += transfer["one_way_distance"]
         job_id = zone["job_id"]
@@ -233,14 +251,21 @@ def build_steps(prepared, ordered, origin, altitude, timeout, work_speed=None, i
             transit.update(estimated_range_m=transfer["one_way_distance"],
                            estimated_time_s=transfer["one_way_distance"] / t_speed)
         steps.append(transit)
-        if mode == "coverage":
+        if pkind in ("boundary_segment", "circle_strip", "circle_sector"):
+            lap_length = route["path_length"]
+            step_laps = 1
+        elif mode == "coverage":
             lap_length = job_search_work_m(zone, lane or 2.0)
+            step_laps = zone["laps"]
         else:
             lap_length = route["path_length"] * zone["laps"]
+            step_laps = zone["laps"]
         work_range += lap_length
         work_time += lap_length / w_speed
         operation = {"type": task_type, "path_mode": mode, "job_id": job_id,
                      "name": zone.get("name", job_id), "zone": zone["label"]}
+        if pkind:
+            operation["partition_kind"] = pkind
         if prepared.get("requested_work_speed") is not None:
             operation["work_speed"] = w_speed
         if zone.get("entry_side"):
@@ -248,9 +273,14 @@ def build_steps(prepared, ordered, origin, altitude, timeout, work_speed=None, i
         if zone.get("direction"):
             operation["direction"] = zone["direction"]
         if task_type == "patrol" or mode == "boundary":
-            operation.update(waypoints=waypoints, laps=zone["laps"])
+            operation.update(waypoints=waypoints, laps=step_laps)
+            if pkind == "boundary_segment" and zone.get("laps", 1) > 1:
+                operation["shared_total_laps"] = zone["laps"]
             if task_type == "search":
                 operation["timeout_sec"] = zone.get("search_timeout", timeout)
+        elif pkind in ("circle_strip", "circle_sector"):
+            operation.update(use_waypoints=True, waypoints=waypoints, laps=1,
+                             timeout_sec=zone.get("search_timeout", timeout))
         else:
             low, high = search_box(zone, altitude)
             operation.update(box_min=low, box_max=high,
@@ -259,7 +289,11 @@ def build_steps(prepared, ordered, origin, altitude, timeout, work_speed=None, i
             operation.update(estimated_range_m=lap_length,
                              estimated_time_s=lap_length / w_speed)
         steps.append(operation)
-        previous = lon_lat(waypoints[-1])
+        # Autonomous fuel_explore has no fixed exit edge; anchor return symmetrically at region center.
+        if task_type == "search" and mode == "coverage" and not pkind and not zone.get("entry_side"):
+            previous = tuple(zone["center"])
+        else:
+            previous = lon_lat(waypoints[-1])
     if not prepared.get("return_to_home", True):
         steps.append({"type": "hover"})
         return steps, transit_range, work_range, work_time

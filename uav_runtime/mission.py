@@ -23,6 +23,11 @@ def constraints_for(base, supplied):
     for job in base.get("single_owner_jobs", []):
         if job not in single:
             single.append(job)
+    for scalar_key in ("collaboration_mode", "max_uavs_per_job"):
+        if scalar_key in base:
+            if scalar_key in result and result[scalar_key] != base[scalar_key]:
+                raise AtomicError("INVALID_ARGUMENT", f"{scalar_key} 与已有约束冲突")
+            result[scalar_key] = base[scalar_key]
     return result
 
 

@@ -21,7 +21,7 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/spatial-compute/scripts/c
 
 ## 2. 区域整理（`resolve_jobs.py`）
 通过 `run.py skills/spatial-compute/scripts/resolve_jobs.py --input '<JSON>'` 调用，输入 `{"jobs":[...], "places":[...]}`：
-- **地名作业**：`{"job_id":"J1","place":"教学楼"}`（用户给定范围时加 `shape` 与尺寸覆盖登记区），同级**必填** `places`（`query_location.py` 返回的 `data` 原数组）。
+- **地名作业**：`{"job_id":"J1","place":"教学楼"}`（用户给定形状与尺寸时加 `shape` 与尺寸完全覆盖登记区；**若用户显式指定了形状如“圆形/矩形区域”但未给尺寸或尺寸为 null，无论是否与登记区形状相同，严禁借用登记区尺寸，直接反问补齐**），同级**必填** `places`（`query_location.py` 返回的 `data` 原数组）。
 - **坐标作业**：`{"job_id":"J1","name":"区域1","center_lon":...,"center_lat":...,"shape":"circle","radius":10}` 或 `shape:"rectangle","length":东西长,"width":南北宽`。全部为坐标作业时可省略 `places`。
 - 可选字段：`uav_id`、`task_type`（`search`/`patrol`）、`laps`、`search_timeout`。仅登记点位且用户未给范围时返回 `MISSING_PARAMETER`，须询问形状与尺寸。
 

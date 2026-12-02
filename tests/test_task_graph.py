@@ -208,7 +208,7 @@ class NumericPlanningTests(unittest.TestCase):
                                edges=[{"from":"A","to":"B","on":"found"}], flight_alt=100))
         heights = [next(a["flight_alt"] for a in v["geometry_plan"]["assignments"] if a["uav_id"] == "UAV-254")
                    for v in result["scenarios"]]
-        self.assertEqual(heights, [100.3, 100.3, 100.3])
+        self.assertEqual(heights, [100.3, 100.3])
 
     def test_common_prefix_auto_executor_does_not_depend_on_unknown_result(self):
         a = area("A", action="search", search_timeout=30)
@@ -349,7 +349,8 @@ class NumericPlanningTests(unittest.TestCase):
             ],
         })
         scens = result["_summary"]["scenarios"]
-        self.assertEqual(len(scens), 9)
+        # S1/S2 only have on="found" edges -> timeout collapses into not_found (2 x 2 = 4 branches).
+        self.assertEqual(len(scens), 4)
         by_id = {s["scenario_id"]: s for s in scens}
         def cmds_of(s):
             asgs = s.get("assignments") or by_id[s["same_assignments_as"]]["assignments"]
@@ -358,7 +359,6 @@ class NumericPlanningTests(unittest.TestCase):
         none_found = next(s for s in scens if s["events"] == {"S1": "not_found", "S2": "not_found"})
         self.assertEqual(cmds_of(both_found).count("report"), 2)
         self.assertEqual(cmds_of(none_found).count("report"), 0)
-        # Compact deduplication collapses 9 branches to 4 distinct action profiles (keeping summary compact)
         distinct_full = sum(1 for s in scens if "assignments" in s)
         self.assertEqual(distinct_full, 4)
 
@@ -415,6 +415,55 @@ class NumericPlanningTests(unittest.TestCase):
         result = compute({
             "uav_ids": ["UAV-275"],
             "constraints": {"fixed_assignments": {"T1": "UAV-275", "H1": "UAV-275"}},
+            "nodes": [
+                {"id": "T1", "action": "transit", "params": {"lon": 120.258902, "lat": 22.686}},
+                {"id": "H1", "action": "hover", "params": {"duration_s": 60}},
+            ],
+            "edges": [{"from": "T1", "to": "H1"}],
+        })
+        self.assertEqual(result["planning_status"], "PLANNED", result["reply"])
+        self.assertEqual(result["_summary"]["scenarios"][0]["assignments"][0]["uav_id"], "UAV-275")
+
+    def test_heterogeneous_return_and_hover_in_single_graph(self):
+        # Single graph omitting top-level return_to_home: UAV-056 executes patrol (returns+lands),
+        # while UAV-162 transits and ends with hover (stays one-way, no return/land).
+        result = compute({
+            "uav_ids": ["UAV-056", "UAV-162"],
+            "nodes": [
+                {"id": "P1", "action": "patrol", "uav_id": "UAV-056",
+                 "job": {"center_lon": 121.536875, "center_lat": 25.063375, "shape": "circle",
+                         "radius": 50, "path_mode": "boundary", "laps": 1}},
+                {"id": "M1", "action": "transit", "uav_id": "UAV-162",
+                 "params": {"lon": 121.662, "lat": 24.992}},
+                {"id": "H1", "action": "hover", "uav_id": "UAV-162", "params": {}},
+            ],
+            "edges": [{"from": "M1", "to": "H1"}],
+        })
+        self.assertEqual(result["planning_status"], "PLANNED", result["reply"])
+        asgs = {row["uav_id"]: row for row in result["_summary"]["scenarios"][0]["assignments"]}
+        cmds_056 = [a["cmd"] for a in asgs["UAV-056"]["actions"]]
+        cmds_162 = [a["cmd"] for a in asgs["UAV-162"]["actions"]]
+        self.assertEqual(cmds_056[-2:], ["follow_path", "land"])
+        self.assertEqual(cmds_162[-1], "hover")
+        self.assertNotIn("land", cmds_162)
+        self.assertFalse(asgs["UAV-162"]["return_to_home"])
+
+    def test_compact_waypoints_rounds_display_coordinates(self):
+        from uav_runtime.graph_planner import _compact_waypoints
+        compact = _compact_waypoints([
+            {"longitude": 121.53687512345678, "latitude": 25.06337598765432, "altitude": 50.333333},
+            {"longitude": 121.53786811111111, "latitude": 25.06337522222222, "altitude": 50.333333},
+        ])
+        self.assertEqual(compact["first"], {"longitude": 121.536875, "latitude": 25.063376, "altitude": 50.33})
+        self.assertEqual(compact["last"], {"longitude": 121.537868, "latitude": 25.063375, "altitude": 50.33})
+
+    def test_non_geometry_nodes_in_allowed_and_single_owner_constraints_succeed(self):
+        result = compute({
+            "uav_ids": ["UAV-275"],
+            "constraints": {
+                "allowed_assignments": {"T1": ["UAV-275"]},
+                "single_owner_jobs": ["T1", "H1"],
+            },
             "nodes": [
                 {"id": "T1", "action": "transit", "params": {"lon": 120.258902, "lat": 22.686}},
                 {"id": "H1", "action": "hover", "params": {"duration_s": 60}},

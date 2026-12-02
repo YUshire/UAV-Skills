@@ -1,5 +1,6 @@
 """Artifact transport and value validation, without planning orchestration."""
 import argparse
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -139,6 +140,47 @@ def publish_artifact(path, serialized):
             temporary.unlink(missing_ok=True)
 
 
+def compact_stdout_payload(payload, max_chars=9600):
+    """Offload bulky compact actions to a sidecar file only when stdout would hit shell truncation."""
+    if not isinstance(payload, dict) or os.environ.get("UAV_PIPELINE_CHILD") == "1":
+        return payload
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(encoded) <= max_chars:
+        return payload
+    summary = payload.get("summary")
+    if not isinstance(summary, dict):
+        return payload
+    compacted = deepcopy(payload)
+    comp_sum = compacted["summary"]
+    extracted = {}
+    participants = comp_sum.get("participants")
+    if isinstance(participants, list):
+        for p in participants:
+            if isinstance(p, dict) and "uav_id" in p and "actions" in p:
+                extracted[p["uav_id"]] = p.pop("actions")
+    scenarios = comp_sum.get("scenarios")
+    if isinstance(scenarios, list):
+        for sc in scenarios:
+            if not isinstance(sc, dict):
+                continue
+            asgs = sc.get("assignments")
+            if isinstance(asgs, list):
+                sc_acts = {
+                    a["uav_id"]: a.pop("actions")
+                    for a in asgs
+                    if isinstance(a, dict) and "uav_id" in a and "actions" in a
+                }
+                if sc_acts:
+                    extracted[sc.get("scenario_id") or f"S{len(extracted) + 1}"] = sc_acts
+    if not extracted:
+        return payload
+    actions_path = ARTIFACTS / "atomic" / f"actions_view-{uuid.uuid4().hex[:12]}.json"
+    publish_artifact(actions_path, json.dumps(extracted, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+    comp_sum["actions_file"] = str(actions_path.resolve())
+    comp_sum["actions_note"] = "动作序列已精简落盘至 actions_file，直接 read_file 读取 1 次即可，禁止拆读原始大产物或写 python -c"
+    return compacted
+
+
 def run(compute, kind):
     parser = argparse.ArgumentParser(description=compute.__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -172,7 +214,8 @@ def run(compute, kind):
         for flag in ("mock", "submitted", "validated"):
             if flag in result:
                 response[flag] = result[flag]
-        response_json = json.dumps(response, ensure_ascii=False, allow_nan=False)
+        response = compact_stdout_payload(response)
+        response_json = json.dumps(response, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         publish_artifact(path, serialized)
         print(response_json)
         return 0
@@ -185,5 +228,5 @@ def run(compute, kind):
                  "message": str(exc)}
     except Exception as exc:
         error = {"status": "INTERNAL_ERROR", "message": str(exc), "error_type": type(exc).__name__}
-    print(json.dumps({**error, "stage": stage, "artifact_created": False}, ensure_ascii=False))
+    print(json.dumps({**error, "stage": stage, "artifact_created": False}, ensure_ascii=False, separators=(",", ":")))
     return 2

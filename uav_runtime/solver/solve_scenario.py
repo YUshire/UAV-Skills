@@ -49,10 +49,18 @@ def build(data):
     lam_uav = lam.get("uav_count", 0.0)
     # 出动数量约束，K 给定时强制出动 K 架，缺省时不施加额外限制
     required_drones = data.get("required_drones", None)
+    max_owners = min(M, max(1, int(data.get("max_uavs_per_job", 5))))
+    collab_mode = data.get("collaboration_mode", "parallel")
+    if collab_mode not in ("parallel", "relay"):
+        raise ValueError("collaboration_mode 须为 parallel 或 relay")
+    C = list(range(1, max_owners + 1))
 
     m = ConcreteModel("uav_patrol")
+    m.collaboration_mode = collab_mode
     m.I = Set(initialize=I, ordered=True)
     m.J = Set(initialize=J, ordered=True)
+    m.K = Set(initialize=K, ordered=True)
+    m.C = Set(initialize=C, ordered=True)
     m.A = Set(initialize=A, dimen=2)
     m.P = Set(initialize=P, dimen=2)
 
@@ -68,7 +76,8 @@ def build(data):
     # 决策变量
     tmax = max(uav[i]["max_endurance"] for i in I)
     m.x = Var(m.I, m.A, domain=Binary)
-    m.u = Var(m.P, m.J, domain=Binary)
+    m.n_cov = Var(m.J, m.C, domain=Binary)  # 区域 j 恰好由 c 架机共担
+    m.v = Var(m.I, m.J, m.C, domain=NonNegativeReals, bounds=(0.0, 1.0))  # y[i,j] * n_cov[j,c]
     m.delta = Var(m.I, domain=Binary)  # 无人机 i 是否被选用
     m.a = Var(m.I, m.J, domain=NonNegativeReals, bounds=lambda m, i, j: (0.0, m.Tmax[i]))
     m.w = Var(m.I, m.J, domain=NonNegativeReals, bounds=lambda m, i, j: (0.0, m.Tmax[i]))
@@ -77,45 +86,42 @@ def build(data):
 
     # 派生量
     m.y = Expression(m.I, m.J, rule=lambda m, i, j: sum(m.x[i, j, k] for k in K if k != j))
-    m.q = Expression(m.I, m.J, rule=lambda m, i, j: sum(m.y[ip, j] for ip in I if ip != i))
-    m.t2 = Expression(m.I, m.J, rule=lambda m, i, j: m.t2b[i, j] * (1 - 0.5 * m.q[i, j]))
-    m.s2 = Expression(m.I, m.J, rule=lambda m, i, j: m.s2b[i, j] * (1 - 0.5 * m.q[i, j]))
+    m.share = Expression(m.I, m.J, rule=lambda m, i, j: sum((1.0 / c) * m.v[i, j, c] for c in m.C))
+    m.t2 = Expression(m.I, m.J, rule=lambda m, i, j: m.t2b[i, j] * m.share[i, j])
+    m.s2 = Expression(m.I, m.J, rule=lambda m, i, j: m.s2b[i, j] * m.share[i, j])
     m.b = Expression(m.I, m.J, rule=lambda m, i, j: m.a[i, j] + m.t2[i, j])
-    m.z = Expression(m.I, m.J, rule=lambda m, i, j: sum(m.u[min(i, ip), max(i, ip), j] for ip in I if ip != i))
     m.L = Expression(
         m.I,
         rule=lambda m, i: sum(m.x[i, j, k] * m.s1[i, j, k] for j, k in A)
-        + sum(m.y[i, j] * m.s2b[i, j] - 0.5 * m.s2b[i, j] * m.z[i, j] for j in J),
+        + sum(m.s2[i, j] for j in J),
     )
 
     # 1 同机同区域至多巡逻一次（返航段也计入）
     m.con_once = Constraint(m.I, m.J, rule=lambda m, i, j: sum(m.x[i, j, k] for k in K if k != j) <= 1)
 
-    # 2 同一区域最多两架无人机
-    m.con_two = Constraint(m.J, rule=lambda m, j: sum(m.y[i, j] for i in I) <= 2)
-
-    # 2b 每个区域至少被巡逻一次（场景建模.md 未列此约束，否则最优解为全部不动）
-    m.con_cover = Constraint(m.J, rule=lambda m, j: sum(m.y[i, j] for i in I) >= 1)
+    # 2 每个区域由 1..max_owners 架无人机共担，并精确线性化 1/c 份额
+    m.con_ncov_one = Constraint(m.J, rule=lambda m, j: sum(m.n_cov[j, c] for c in m.C) == 1)
+    m.con_ncov_match = Constraint(
+        m.J, rule=lambda m, j: sum(m.y[i, j] for i in I) == sum(c * m.n_cov[j, c] for c in m.C)
+    )
+    m.con_v_sum = Constraint(m.I, m.J, rule=lambda m, i, j: sum(m.v[i, j, c] for c in m.C) == m.y[i, j])
+    m.con_v_ub = Constraint(m.I, m.J, m.C, rule=lambda m, i, j, c: m.v[i, j, c] <= m.n_cov[j, c])
 
     # 2c 无人机选用与任务执行关联：y_{i,j} <= delta_i
     m.con_delta = Constraint(m.I, m.J, rule=lambda m, i, j: m.y[i, j] <= m.delta[i])
 
-    # 3 两机同区域巡逻区间必须重叠
-    m.con_ov_a = Constraint(
-        m.P, m.J,
-        rule=lambda m, i, ip, j: m.a[i, j] + eps
-        <= m.b[ip, j] + (Mt[i] + eps) * (2 - m.y[i, j] - m.y[ip, j]),
-    )
-    m.con_ov_b = Constraint(
-        m.P, m.J,
-        rule=lambda m, i, ip, j: m.a[ip, j] + eps
-        <= m.b[i, j] + (Mt[ip] + eps) * (2 - m.y[i, j] - m.y[ip, j]),
-    )
-
-    # 4 u = y_i * y_ip 的线性化
-    m.con_u1 = Constraint(m.P, m.J, rule=lambda m, i, ip, j: m.u[i, ip, j] <= m.y[i, j])
-    m.con_u2 = Constraint(m.P, m.J, rule=lambda m, i, ip, j: m.u[i, ip, j] <= m.y[ip, j])
-    m.con_u3 = Constraint(m.P, m.J, rule=lambda m, i, ip, j: m.u[i, ip, j] >= m.y[i, j] + m.y[ip, j] - 1)
+    # 3 两机同区域巡逻区间必须重叠（仅 parallel 模式；relay 接力模式不强制时间重叠）
+    if collab_mode != "relay":
+        m.con_ov_a = Constraint(
+            m.P, m.J,
+            rule=lambda m, i, ip, j: m.a[i, j] + eps
+            <= m.b[ip, j] + (Mt[i] + eps) * (2 - m.y[i, j] - m.y[ip, j]),
+        )
+        m.con_ov_b = Constraint(
+            m.P, m.J,
+            rule=lambda m, i, ip, j: m.a[ip, j] + eps
+            <= m.b[i, j] + (Mt[ip] + eps) * (2 - m.y[i, j] - m.y[ip, j]),
+        )
 
     # 5 时序链：巡逻 j 结束并转场到 k 后才能开始 k 的巡逻
     m.con_chain = Constraint(
@@ -152,7 +158,7 @@ def build(data):
         m.I,
         rule=lambda m, i: sum(m.x[i, j, k] * m.t1[i, j, k] for j, k in A)
         + sum(m.w[i, j] for j in J)
-        + sum(m.t2b[i, j] * m.y[i, j] - 0.5 * m.t2b[i, j] * m.z[i, j] for j in J)
+        + sum(m.t2[i, j] for j in J)
         <= m.Tmax[i],
     )
 
@@ -191,11 +197,10 @@ def build(data):
     )
     m.con_cmax = Constraint(m.I, rule=lambda m, i: m.Cmax >= m.e[i])
 
-    # 10b 有效不等式：单机终末时刻不低于其航线上各段最短耗时之和
-    t2half = {(i, j): (uav[i]["patrol_time_base"][j] / 2.0 if j >= 1 else 0.0) for i in I for j in K}
+    # 10b 有效不等式：单机终末时刻不低于其航线上各段实际耗时之和
     m.con_e_lb = Constraint(
         m.I,
-        rule=lambda m, i: m.e[i] >= sum(m.x[i, j, k] * (m.t1[i, j, k] + t2half[i, j]) for j, k in A),
+        rule=lambda m, i: m.e[i] >= sum(m.x[i, j, k] * m.t1[i, j, k] for j, k in A) + sum(m.t2[i, j] for j in J),
     )
 
     # 目标：四项按基准值归一化后加权
@@ -282,7 +287,7 @@ def collect(m, idx):
         used = (
             sum(value(m.x[i, j, k]) * value(m.t1[i, j, k]) for j, k in A)
             + sum(value(m.w[i, j]) for j in J)
-            + sum(value(m.t2[i, j]) * value(m.y[i, j]) for j in J)
+            + sum(value(m.t2[i, j]) for j in J)
         )
         out["uavs"].append({
             "id": i,
@@ -295,20 +300,20 @@ def collect(m, idx):
             "endurance_used": rnd(used),
             "endurance_limit": value(m.Tmax[i]),
         })
+    collab_mode = getattr(m, "collaboration_mode", "parallel")
     for j in J:
         who = [i for i in I if value(m.y[i, j]) > 0.5]
         row = {
             "id": j,
             "uavs": who,
             "patrol_times": [rnd(value(m.t2[i, j])) for i in who],
-            "overlapping": len(who) > 1,
+            "overlapping": len(who) > 1 and collab_mode != "relay",
             "overlap_interval": None,
         }
-        if len(who) > 1:
-            a, b = who[0], who[1]
+        if len(who) > 1 and collab_mode != "relay":
             row["overlap_interval"] = [
-                rnd(max(value(m.a[a, j]), value(m.a[b, j]))),
-                rnd(min(value(m.b[a, j]), value(m.b[b, j]))),
+                rnd(max(value(m.a[u, j]) for u in who)),
+                rnd(min(value(m.b[u, j]) for u in who)),
             ]
         out["regions"].append(row)
     return out
@@ -343,11 +348,18 @@ def print_report(out):
         elif len(r["uavs"]) == 1:
             print("区域 %d：无人机 %d 单独巡逻，巡逻时间 %.1f s" % (r["id"], r["uavs"][0], r["patrol_times"][0]))
         else:
-            print(
-                "区域 %d：无人机 %d 与 %d 同时巡逻，巡逻时间 %.1f / %.1f s（基准值一半），重叠 [%.1f, %.1f]"
-                % (r["id"], r["uavs"][0], r["uavs"][1], r["patrol_times"][0], r["patrol_times"][1],
-                   r["overlap_interval"][0], r["overlap_interval"][1])
-            )
+            uav_str = "、".join(str(u) for u in r["uavs"])
+            time_str = " / ".join("%.1f" % t for t in r["patrol_times"])
+            if r["overlap_interval"] is not None:
+                print(
+                    "区域 %d：无人机 %s 同时巡逻，巡逻时间 %s s（基准值 1/%d），重叠 [%.1f, %.1f]"
+                    % (r["id"], uav_str, time_str, len(r["uavs"]), r["overlap_interval"][0], r["overlap_interval"][1])
+                )
+            else:
+                print(
+                    "区域 %d：无人机 %s 接力巡逻，巡逻时间 %s s（基准值 1/%d）"
+                    % (r["id"], uav_str, time_str, len(r["uavs"]))
+                )
     print()
     print("出发段与返航段：")
     for u in out["uavs"]:

@@ -93,11 +93,37 @@ def _compact_issue(issue):
     return out
 
 
+def _round_wp(pt):
+    """Round compact summary waypoint coordinates without mutating full artifacts."""
+    if not isinstance(pt, dict):
+        return pt
+    out = dict(pt)
+    for k in ("longitude", "latitude"):
+        if isinstance(out.get(k), float):
+            out[k] = round(out[k], 6)
+    if isinstance(out.get("altitude"), float):
+        out["altitude"] = round(out["altitude"], 2)
+    return out
+
+
+def _round_box(box):
+    if isinstance(box, list) and len(box) == 3 and all(isinstance(v, (int, float)) for v in box):
+        return [round(float(box[0]), 6), round(float(box[1]), 6), round(float(box[2]), 2)]
+    return box
+
+
+def _round_summary_floats(row, keys):
+    for k in keys:
+        if isinstance(row.get(k), float):
+            row[k] = round(row[k], 2)
+    return row
+
+
 def _compact_waypoints(waypoints):
     return {
         "count": len(waypoints),
-        "first": waypoints[0] if waypoints else None,
-        "last": waypoints[-1] if waypoints else None,
+        "first": _round_wp(waypoints[0]) if waypoints else None,
+        "last": _round_wp(waypoints[-1]) if waypoints else None,
     }
 
 
@@ -225,6 +251,16 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
         for uid in actors.get(nid) or []:
             uav_nodes.setdefault(uid, []).append(nid)
 
+    plan_geom_steps = {}
+    for row in (plan or {}).get("assignments", []):
+        row_uid = row.get("uav_id")
+        if not row_uid:
+            continue
+        for step in row.get("steps") or []:
+            jid = step.get("job_id")
+            if jid:
+                plan_geom_steps[(row_uid, jid)] = step
+
     synthesized = {}
     base_alt = float(graph.get("flight_alt", DEFAULT_REF_ALT_M))
     order = list(altitude_order or [])
@@ -298,6 +334,44 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                     add("follow_path", {"target": params.get("target") or params.get("description") or nid, "skip_unreachable": False})
             elif kind in GEOMETRY_ACTIONS:
                 did_return = False
+                precomputed = plan_geom_steps.get((uid, nid))
+                if precomputed is not None and (precomputed.get("waypoints") or ("box_min" in precomputed and "box_max" in precomputed)):
+                    wps = precomputed.get("waypoints") or []
+                    if wps and current_pos is not None:
+                        leg = direct_route(current_pos, lon_lat(wps[0]), flight_alt)
+                        total_range_m += leg["one_way_distance"]
+                        if speed:
+                            total_time_s += leg["one_way_distance"] / speed
+                        add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False})
+                    if origin is not None and wps:
+                        for pt in (wps[0], wps[-1]):
+                            max_point_dist_m = max(
+                                max_point_dist_m,
+                                direct_route(origin, lon_lat(pt), flight_alt, points=0)["one_way_distance"],
+                            )
+                    w_speed = precomputed.get("work_speed") or work_speed or speed
+                    work_len = precomputed.get("estimated_range_m") or 0.0
+                    work_dur = precomputed.get("estimated_time_s")
+                    if work_dur is None and w_speed:
+                        work_dur = work_len / w_speed
+                    total_range_m += work_len
+                    total_time_s += work_dur or 0.0
+                    mode = precomputed.get("path_mode") or job_path_mode(node.get("job") or {}, kind)
+                    if kind == "search" and mode == "coverage" and not precomputed.get("use_waypoints") and "box_min" in precomputed and "box_max" in precomputed:
+                        timeout_sec = float(precomputed.get("timeout_sec") or (node.get("job") or {}).get("search_timeout") or request.get("search_timeout") or 1200)
+                        add("fuel_explore", {"box_min": _round_box(precomputed["box_min"]), "box_max": _round_box(precomputed["box_max"]), "timeout_sec": timeout_sec}, cmd_speed=w_speed)
+                        if wps and not precomputed.get("entry_side") and not precomputed.get("partition_kind"):
+                            current_pos = lon_lat(wps[0])
+                        elif wps:
+                            current_pos = lon_lat(wps[-1])
+                    else:
+                        laps = int(precomputed.get("laps") or 1)
+                        wview = _compact_waypoints(wps)
+                        for _ in range(laps):
+                            add("patrol_move", {"waypoints": wview, "skip_unreachable": False}, cmd_speed=w_speed)
+                        if wps:
+                            current_pos = lon_lat(wps[-1])
+                    continue
                 job = deepcopy(node.get("job") or {})
                 has_unbound = bool(list(references(bind(job, bindings))))
                 if not has_unbound:
@@ -331,12 +405,13 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                         if kind == "search" and mode == "coverage":
                             bmin, bmax = search_box(zone, flight_alt)
                             timeout_sec = float(job.get("search_timeout") or request.get("search_timeout") or 1200)
-                            add("fuel_explore", {"box_min": bmin, "box_max": bmax, "timeout_sec": timeout_sec}, cmd_speed=w_speed)
+                            add("fuel_explore", {"box_min": _round_box(bmin), "box_max": _round_box(bmax), "timeout_sec": timeout_sec}, cmd_speed=w_speed)
+                            current_pos = tuple(zone["center"]) if not zone.get("entry_side") else lon_lat(route["waypoints"][-1])
                         else:
                             wview = _compact_waypoints(route["waypoints"])
                             for _ in range(laps):
                                 add("patrol_move", {"waypoints": wview, "skip_unreachable": False}, cmd_speed=w_speed)
-                        current_pos = lon_lat(route["waypoints"][-1])
+                            current_pos = lon_lat(route["waypoints"][-1])
                     except Exception:
                         all_legs_resolved = False
                         add("fuel_explore" if kind == "search" else "patrol_move", {"job_id": nid, "job": job})
@@ -461,6 +536,7 @@ def _scenario_summary(variant):
                 item["estimated_battery_after"] = synthesized[uid]["estimated_battery_after"]
         if uid in action_reports and variant.get("planning_status") not in ("INFEASIBLE", "BLOCKED"):
             item["actions"] = action_reports[uid]
+        _round_summary_floats(item, ("time_budget_s", "estimated_battery_after", "reserved_airborne_time_s", "estimated_time_s"))
         assignments.append(item)
     for uid, info in synthesized.items():
         if uid in seen_uavs:
@@ -483,6 +559,7 @@ def _scenario_summary(variant):
             item["estimated_time_s"] = info["estimated_time_s"]
         if info.get("estimated_battery_after") is not None:
             item["estimated_battery_after"] = info["estimated_battery_after"]
+        _round_summary_floats(item, ("time_budget_s", "estimated_battery_after", "reserved_airborne_time_s", "estimated_time_s"))
         assignments.append(item)
     return {
         "scenario_id": variant.get("scenario_id"),
@@ -693,6 +770,20 @@ def _actors(graph, active, plan, request=None):
     return actors
 
 
+def _is_discoverer_node(graph, nid, actors):
+    node = graph["indexed"][nid]
+    if node.get("actor_mode") == "discoverer":
+        return True
+    if node.get("uav_id") or actors.get(nid):
+        return False
+    if node["action"] not in {"report", "track", "hover", "observe"}:
+        return False
+    return any(
+        e["on"] == "found" and len(actors.get(e["from"], [])) >= 2
+        for e in graph["incoming"][nid]
+    )
+
+
 def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
     active, nodes = variant["active"], graph["indexed"]
     actors = _actors(graph, active, plan, request)
@@ -709,9 +800,9 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
                     tail[uid] = transit
             elif "estimated_time_s" in step and "job_id" in step:
                 duration = step["estimated_time_s"]
-                # Reserve the full search timeout, instead of treating a short
-                # strip estimate as a guarantee about autonomous search time.
-                if step["type"] == "search":
+                # Reserve the full search timeout only for open-ended autonomous fuel_explore;
+                # deterministic waypoint searches (boundary / circle_strip / circle_sector) finish on schedule.
+                if step["type"] == "search" and not (step.get("path_mode") == "boundary" or step.get("use_waypoints")):
                     duration = max(duration, step["timeout_sec"])
                 metrics[(step["job_id"], uid)] = transit + duration
         for target, field in ((climb, "max_up_speed"), (descent, "max_down_speed")):
@@ -721,7 +812,7 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
             else:
                 target[uid] = None
                 pending.append(_issue("MISSING_VERTICAL_SPEED", f"{uid}缺少有效{field}，不能算完整起降时间"))
-    clock, resource, first_flight, last_flight, timeline = {}, {}, {}, {}, []
+    clock, resource, first_flight, last_flight, uav_node_end, timeline = {}, {}, {}, {}, {}, []
     has_takeoff, resource_edges, violations = set(), [], []
     base_alt = float(graph.get("flight_alt", DEFAULT_REF_ALT_M))
     for nid in active:
@@ -739,7 +830,10 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
             ready = None if None in times else max(times)
         durations, starts, finishes = [], [], []
         who = actors[nid]
-        if not who and kind != "report":
+        is_discoverer = _is_discoverer_node(graph, nid, actors)
+        if not who and is_discoverer:
+            pending.append(_issue("RUNTIME_DISCOVERER", "该步骤由最先发现目标的执行机在运行期触发", nid))
+        elif not who and kind != "report":
             pending.append(_issue("NEEDS_EXECUTOR", "该步骤的执行机尚未唯一确定", nid))
         for uid in who or [None]:
             duration = node["params"].get("duration_s")
@@ -797,13 +891,16 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
                     pending.append(_issue("NEEDS_DURATION", "该步骤需要持续时间或实际路径耗时", nid))
                 else:
                     duration = 0.0
+            elif duration is None and node["params"].get("stop_condition"):
+                stop_cond = node["params"]["stop_condition"]
+                pending.append(_issue("RUNTIME_STOP_CONDITION", f"该步骤按条件终止（{stop_cond}），实际持续时长取决于目标动态", nid))
             elif duration is None and kind in {"track", "observe", "scan", "transit"}:
                 if uid and uid not in rows:
                     transit_all_known[uid] = False
                 pending.append(_issue("NEEDS_DURATION", "该步骤需要持续时间或实际路径耗时", nid))
             elif duration is None:
                 duration = 0.0  # Control-interface latency is not calibrated.
-            if duration is None:
+            if duration is None and not node["params"].get("stop_condition"):
                 pending.append(_issue("RUNTIME_TIMING", "该步骤的完整耗时尚待计算", nid))
             start = ready
             if uid and kind in FLIGHT_ACTIONS:
@@ -820,6 +917,8 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
                 last_flight[uid] = end
             else:
                 end = None if start is None or duration is None else start + duration
+            if uid:
+                uav_node_end[(uid, nid)] = end
             starts.append(start)
             finishes.append(end)
             durations.append(duration)
@@ -831,13 +930,17 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
     budgets, finish_times = [], list(clock.values())
     for uid, row in rows.items():
         actor_nodes = [nid for nid in active if uid in actors[nid]]
-        ends = [clock[nid] for nid in actor_nodes]
+        ends = [uav_node_end.get((uid, nid), clock[nid]) for nid in actor_nodes]
         final = None if None in ends else max(ends)
         flight_actor_nodes = [nid for nid in actor_nodes if nodes[nid]["action"] in FLIGHT_ACTIONS]
         explicit_return = bool(flight_actor_nodes and nodes[flight_actor_nodes[-1]]["action"] == "return")
         explicit_land = bool(flight_actor_nodes and nodes[flight_actor_nodes[-1]]["action"] == "land")
-        extras = (0 if explicit_return else tail.get(uid, 0))
-        down = 0 if explicit_land else descent.get(uid)
+        ends_hover = (
+            request.get("return_to_home") is False
+            or ("return_to_home" not in request and bool(flight_actor_nodes and nodes[flight_actor_nodes[-1]]["action"] in ("hover", "wait")))
+        )
+        extras = 0 if (explicit_return or ends_hover) else tail.get(uid, 0)
+        down = 0 if (explicit_land or ends_hover) else descent.get(uid)
         final = None if final is None or down is None else final + extras + down
         start = first_flight.get(uid)
         duration = None if final is None or start is None else final - start
@@ -946,7 +1049,7 @@ def _reply(graph, variants, state, request):
         nid, kind = node["id"], node["action"]
         conditions = [e["from"] + EVENT_LABELS[e["on"]] for e in graph["incoming"][nid]]
         prefix = ("；".join(conditions) if node["join"] == "all" else "任一满足：" + "；".join(conditions)) if conditions else "开始时"
-        actor = node.get("uav_id") or "按分支分配执行机"
+        actor = node.get("uav_id") or ("由发现目标的执行机" if node.get("actor_mode") == "discoverer" else "按分支分配执行机")
         details = []
         if node.get("job"):
             job = node["job"]
@@ -975,6 +1078,8 @@ def _reply(graph, variants, state, request):
                     details.append(str(value))
         if "duration_s" in params:
             details.append(f"持续{params['duration_s']:g}秒")
+        elif "stop_condition" in params:
+            details.append(f"终止条件：{params['stop_condition']}")
         elif kind in {"track", "observe", "hover", "wait", "scan"}:
             details.append("持续时间未指定，待补")
         if "until_step" in params:
@@ -1009,11 +1114,16 @@ def compute(request):
     """规划任务图与可达分支，复用原计算链；不注册、不下发、不启动感知。"""
     graph = validate(request)
     supplied = require(request.get("constraints", {}), "constraints", dict)
-    if set(supplied) - {"fixed_assignments", "allowed_assignments", "single_owner_jobs", "required_drones"}:
+    if set(supplied) - {"fixed_assignments", "allowed_assignments", "single_owner_jobs", "required_drones", "collaboration_mode", "max_uavs_per_job"}:
         raise AtomicError("INVALID_ARGUMENT", "任务图分配约束含不支持的字段")
     if "required_drones" in supplied and (type(supplied["required_drones"]) is not int
                                           or not 1 <= supplied["required_drones"] <= 64):
         raise AtomicError("INVALID_ARGUMENT", "required_drones须为1..64的整数")
+    if "collaboration_mode" in supplied and supplied["collaboration_mode"] not in ("parallel", "relay"):
+        raise AtomicError("INVALID_ARGUMENT", "collaboration_mode须为parallel或relay")
+    if "max_uavs_per_job" in supplied and (type(supplied["max_uavs_per_job"]) is not int
+                                             or not 1 <= supplied["max_uavs_per_job"] <= 64):
+        raise AtomicError("INVALID_ARGUMENT", "max_uavs_per_job须为1..64的整数")
     for key in ("fixed_assignments", "allowed_assignments", "single_owner_jobs"):
         if key in supplied:
             if not isinstance(supplied[key], dict if key != "single_owner_jobs" else list):
@@ -1031,9 +1141,29 @@ def compute(request):
                         graph["indexed"][j]["uav_id"] = uid
                         supplied["fixed_assignments"].pop(j, None)
                 continue
-            if any(j not in graph["indexed"] or graph["indexed"][j]["action"] not in GEOMETRY_ACTIONS
-                   for j in supplied[key]):
-                raise AtomicError("INVALID_ARGUMENT", "分配约束必须引用区域作业节点")
+            if key == "allowed_assignments":
+                for j, uids in list(supplied["allowed_assignments"].items()):
+                    if j not in graph["indexed"]:
+                        raise AtomicError("INVALID_ARGUMENT", "分配约束引用未知节点", node_id=j)
+                    if graph["indexed"][j]["action"] not in GEOMETRY_ACTIONS:
+                        if not isinstance(uids, list) or not uids or not all(isinstance(u, str) and u for u in uids):
+                            raise AtomicError("INVALID_ARGUMENT", "allowed_assignments列表无效", node_id=j)
+                        if len(uids) == 1:
+                            existing_uid = graph["indexed"][j].get("uav_id")
+                            if existing_uid and existing_uid != uids[0]:
+                                raise AtomicError("INVALID_ARGUMENT", "固定归属与节点机号冲突", node_id=j)
+                            graph["indexed"][j]["uav_id"] = uids[0]
+                        supplied["allowed_assignments"].pop(j, None)
+                continue
+            if key == "single_owner_jobs":
+                for j in supplied["single_owner_jobs"]:
+                    if j not in graph["indexed"]:
+                        raise AtomicError("INVALID_ARGUMENT", "分配约束引用未知节点", node_id=j)
+                supplied["single_owner_jobs"] = [
+                    j for j in supplied["single_owner_jobs"]
+                    if graph["indexed"][j]["action"] in GEOMETRY_ACTIONS
+                ]
+                continue
     request = {**request, "constraints": supplied} if "constraints" in request else request
     variants = scenarios(graph, request.get("observed_events"))
     places_cache = query({"entity": "places"})["places"]
@@ -1181,4 +1311,6 @@ def compute(request):
         budget_scope="水平转场和覆盖/巡逻长度估计；时间按搜索时限、起降、已知等待及返航预留，未认证完整能耗与现场障碍",
         scenarios=scenarios_summary,
     )
+    if scenarios_summary and len(json.dumps(result["_summary"], ensure_ascii=False, separators=(",", ":"))) > 8800:
+        result["_summary"]["reply"] = "详见 scenarios 字段（完整文本已省略以避免工具输出超 10,000 字符截断）"
     return result
