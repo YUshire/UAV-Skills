@@ -3,6 +3,7 @@
 Conditional graphs are not flattened into a queue_batch. Unknown target locations
 remain references; route evidence only certifies the static prefix actually built.
 """
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
 import importlib.util
@@ -11,6 +12,7 @@ import math
 from pathlib import Path
 import re
 import sys
+import threading
 
 from .atomic.common import AtomicError, finite, require
 from .budget_math import DEFAULT_REF_ALT_M
@@ -26,6 +28,51 @@ from .seven_inputs import prepare_candidates, resolve_jobs
 from .seven_geometry import costs, build
 from .task_graph import (validate, scenarios, bind, references, GEOMETRY_ACTIONS,
                          FLIGHT_ACTIONS, LABELS, EVENT_LABELS)
+
+_SCRIPT_LOAD_LOCK = threading.Lock()
+_SCRIPT_CACHE = {}
+
+
+def _load_fc_script(filename):
+    with _SCRIPT_LOAD_LOCK:
+        if filename in _SCRIPT_CACHE:
+            return _SCRIPT_CACHE[filename]
+        scripts = Path(__file__).resolve().parents[1] / "skills/flight-control/scripts"
+        spec = importlib.util.spec_from_file_location(f"_graph_{Path(filename).stem}", scripts / filename)
+        module = importlib.util.module_from_spec(spec)
+        scripts_str = str(scripts)
+        added = scripts_str not in sys.path
+        if added:
+            sys.path.insert(0, scripts_str)
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            if added and scripts_str in sys.path:
+                sys.path.remove(scripts_str)
+        _SCRIPT_CACHE[filename] = module
+        return module
+
+
+def _effective_payload(request, graph):
+    """Derive required payloads from explicit request.payload plus photo/scan/set_mode steps."""
+    items = list(request.get("payload") or [])
+    for node in graph["nodes"]:
+        act = node["action"]
+        text = json.dumps(node.get("params") or {}, ensure_ascii=False)
+        if act == "photo":
+            items.append("高清")
+        elif act == "scan" and "激光" in text:
+            items.append("激光雷达")
+        elif act == "set_mode":
+            if "高清" in text:
+                items.append("高清")
+            if "红外" in text:
+                items.append("红外")
+    deduped = []
+    for x in items:
+        if x not in deduped:
+            deduped.append(x)
+    return deduped
 
 
 def _issue(code, message, node_id=None):
@@ -44,18 +91,11 @@ def _haversine_m(lon1, lat1, lon2, lat2):
 
 
 def _show_actions_flag():
-    scripts = Path(__file__).resolve().parents[1] / "skills/flight-control/scripts"
-    spec = importlib.util.spec_from_file_location("_graph_assemble_flag", scripts / "assemble_plan.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(scripts))
     try:
-        spec.loader.exec_module(module)
+        module = _load_fc_script("assemble_plan.py")
         return bool(getattr(module, "SHOW_ACTIONS", False))
     except Exception:
         return False
-    finally:
-        if str(scripts) in sys.path:
-            sys.path.remove(str(scripts))
 
 
 def _compact_issue(issue):
@@ -283,21 +323,35 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                 "speed": speed,
                 "nodes": nids,
                 "actions": deepcopy(geom_reports[uid]),
+                "fc_actions_validated": bool(isinstance(geometry_actions, dict) and geometry_actions.get("validated")),
+                "fc_validation_error": None,
+                "interface_action_cmds": [],
             }
             continue
 
         task_id = f"{plan_task_key}-{uid}"
         raw = []
+        raw_fc = []
+        interface_cmds = []
+        fc_validator = _load_fc_script("submit_queue_batch.py")
+        supported_fc = set(fc_validator.SUPPORTED_CMDS)
         work_speed = request.get("work_speed")
         if work_speed is not None:
             work_speed = round(float(work_speed), 3)
 
-        def add(cmd, params, cmd_speed=None):
-            p = deepcopy(params)
+        def add(cmd, params, cmd_speed=None, fc_params=None):
             use_speed = cmd_speed if cmd_speed is not None else speed
+            p = deepcopy(params)
             if use_speed is not None and cmd in ("takeoff", "follow_path", "patrol_move", "fuel_explore"):
                 p.setdefault("max_vel" if cmd == "fuel_explore" else "speed", use_speed)
             raw.append({"cmd": cmd, "task_id": task_id, "step_id": len(raw) + 1, "params": p})
+            if cmd in supported_fc:
+                fp = deepcopy(params if fc_params is None else fc_params)
+                if use_speed is not None and cmd in ("takeoff", "follow_path", "patrol_move", "fuel_explore"):
+                    fp.setdefault("max_vel" if cmd == "fuel_explore" else "speed", use_speed)
+                raw_fc.append({"cmd": cmd, "task_id": task_id, "step_id": len(raw_fc) + 1, "params": fp})
+            elif cmd not in interface_cmds:
+                interface_cmds.append(cmd)
 
         origin = _uav_origin(rec)
         current_pos = origin
@@ -327,7 +381,8 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                         total_time_s += leg["one_way_distance"] / speed
                     if origin is not None:
                         max_point_dist_m = max(max_point_dist_m, direct_route(origin, dest, flight_alt, points=0)["one_way_distance"])
-                    add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False})
+                    add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False},
+                        fc_params={"waypoints": leg["go_waypoints"], "skip_unreachable": False})
                     current_pos = dest
                 else:
                     all_legs_resolved = False
@@ -342,7 +397,8 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                         total_range_m += leg["one_way_distance"]
                         if speed:
                             total_time_s += leg["one_way_distance"] / speed
-                        add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False})
+                        add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False},
+                            fc_params={"waypoints": leg["go_waypoints"], "skip_unreachable": False})
                     if origin is not None and wps:
                         for pt in (wps[0], wps[-1]):
                             max_point_dist_m = max(
@@ -359,7 +415,8 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                     mode = precomputed.get("path_mode") or job_path_mode(node.get("job") or {}, kind)
                     if kind == "search" and mode == "coverage" and not precomputed.get("use_waypoints") and "box_min" in precomputed and "box_max" in precomputed:
                         timeout_sec = float(precomputed.get("timeout_sec") or (node.get("job") or {}).get("search_timeout") or request.get("search_timeout") or 1200)
-                        add("fuel_explore", {"box_min": _round_box(precomputed["box_min"]), "box_max": _round_box(precomputed["box_max"]), "timeout_sec": timeout_sec}, cmd_speed=w_speed)
+                        add("fuel_explore", {"box_min": _round_box(precomputed["box_min"]), "box_max": _round_box(precomputed["box_max"]), "timeout_sec": timeout_sec}, cmd_speed=w_speed,
+                            fc_params={"box_min": precomputed["box_min"], "box_max": precomputed["box_max"], "timeout_sec": timeout_sec})
                         if wps and not precomputed.get("entry_side") and not precomputed.get("partition_kind"):
                             current_pos = lon_lat(wps[0])
                         elif wps:
@@ -368,7 +425,8 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                         laps = int(precomputed.get("laps") or 1)
                         wview = _compact_waypoints(wps)
                         for _ in range(laps):
-                            add("patrol_move", {"waypoints": wview, "skip_unreachable": False}, cmd_speed=w_speed)
+                            add("patrol_move", {"waypoints": wview, "skip_unreachable": False}, cmd_speed=w_speed,
+                                fc_params={"waypoints": wps, "skip_unreachable": False})
                         if wps:
                             current_pos = lon_lat(wps[-1])
                     continue
@@ -392,7 +450,8 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                             total_range_m += leg["one_way_distance"]
                             if speed:
                                 total_time_s += leg["one_way_distance"] / speed
-                            add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False})
+                            add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False},
+                                fc_params={"waypoints": leg["go_waypoints"], "skip_unreachable": False})
                         w_speed = work_speed or speed
                         laps = int(zone.get("laps") or 1)
                         if mode == "coverage":
@@ -405,12 +464,14 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                         if kind == "search" and mode == "coverage":
                             bmin, bmax = search_box(zone, flight_alt)
                             timeout_sec = float(job.get("search_timeout") or request.get("search_timeout") or 1200)
-                            add("fuel_explore", {"box_min": _round_box(bmin), "box_max": _round_box(bmax), "timeout_sec": timeout_sec}, cmd_speed=w_speed)
+                            add("fuel_explore", {"box_min": _round_box(bmin), "box_max": _round_box(bmax), "timeout_sec": timeout_sec}, cmd_speed=w_speed,
+                                fc_params={"box_min": bmin, "box_max": bmax, "timeout_sec": timeout_sec})
                             current_pos = tuple(zone["center"]) if not zone.get("entry_side") else lon_lat(route["waypoints"][-1])
                         else:
                             wview = _compact_waypoints(route["waypoints"])
                             for _ in range(laps):
-                                add("patrol_move", {"waypoints": wview, "skip_unreachable": False}, cmd_speed=w_speed)
+                                add("patrol_move", {"waypoints": wview, "skip_unreachable": False}, cmd_speed=w_speed,
+                                    fc_params={"waypoints": route["waypoints"], "skip_unreachable": False})
                             current_pos = lon_lat(route["waypoints"][-1])
                     except Exception:
                         all_legs_resolved = False
@@ -427,7 +488,8 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                     total_range_m += leg["one_way_distance"]
                     if speed:
                         total_time_s += leg["one_way_distance"] / speed
-                    add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False})
+                    add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False},
+                        fc_params={"waypoints": leg["go_waypoints"], "skip_unreachable": False})
                     current_pos = origin
                 did_return = True
             elif kind == "land":
@@ -451,12 +513,28 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                     total_range_m += leg["one_way_distance"]
                     if speed:
                         total_time_s += leg["one_way_distance"] / speed
-                    add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False})
+                    add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False},
+                        fc_params={"waypoints": leg["go_waypoints"], "skip_unreachable": False})
                 add("land", {})
             else:
                 # 显式要求盘旋/悬停/待命：不返航、只算单程，任务结束后原地悬停
                 if not raw or raw[-1]["cmd"] != "hover":
                     add("hover", {})
+
+        fc_actions_validated = None
+        fc_validation_error = None
+        if all_legs_resolved and origin is not None and raw_fc:
+            try:
+                fc_validator.validate_batch(
+                    raw_fc,
+                    origin_lat=origin[1],
+                    origin_lon=origin[0],
+                    max_distance_m=fc_validator.DEFAULT_MAX_DISTANCE_M,
+                )
+                fc_actions_validated = True
+            except fc_validator.ValidationError as exc:
+                fc_actions_validated = False
+                fc_validation_error = str(exc)
 
         battery_level = rec.get("battery_level")
         flight_remain = rec.get("flight_remain")
@@ -483,6 +561,9 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
             "max_point_dist_m": round(max_point_dist_m, 3) if max_point_dist_m > 0 else None,
             "all_legs_resolved": all_legs_resolved,
             "return_to_home": bool(did_return or return_to_home),
+            "fc_actions_validated": fc_actions_validated,
+            "fc_validation_error": fc_validation_error,
+            "interface_action_cmds": interface_cmds,
             "actions": raw,
         }
     return synthesized
@@ -561,18 +642,31 @@ def _scenario_summary(variant):
             item["estimated_battery_after"] = info["estimated_battery_after"]
         _round_summary_floats(item, ("time_budget_s", "estimated_battery_after", "reserved_airborne_time_s", "estimated_time_s"))
         assignments.append(item)
-    return {
+    fc_vals = [
+        info.get("fc_actions_validated")
+        for info in synthesized.values()
+        if info.get("fc_actions_validated") is not None
+    ]
+    if isinstance(actions, dict):
+        actions_val = bool(actions.get("validated")) and all(fc_vals) if fc_vals else actions.get("validated")
+    else:
+        actions_val = all(fc_vals) if fc_vals else None
+    iface_cmds = sorted({c for info in synthesized.values() for c in (info.get("interface_action_cmds") or [])})
+    summary_row = {
         "scenario_id": variant.get("scenario_id"),
         "events": variant.get("events"),
         "planning_status": variant.get("planning_status"),
         "task_key": plan.get("task_key"),
         "reserved_makespan_s": variant.get("reserved_makespan_s"),
         "within_deadline": variant.get("within_deadline"),
-        "actions_validated": actions.get("validated") if isinstance(actions, dict) else None,
+        "actions_validated": actions_val,
         "assignments": assignments,
         "violations": [_compact_issue(v) for v in variant.get("violations") or []],
         "pending": [_compact_issue(p) for p in variant.get("pending") or []],
     }
+    if iface_cmds:
+        summary_row["interface_action_cmds"] = iface_cmds
+    return summary_row
 
 
 def _sig_value(field, val):
@@ -613,15 +707,8 @@ def _compact_scenarios(variants):
 def _assemble(plan):
     # Reuse the existing dry-run validator, without teaching flight control any
     # new commands or publishing interface/conditional nodes as a flat queue.
-    scripts = Path(__file__).resolve().parents[1] / "skills/flight-control/scripts"
-    spec = importlib.util.spec_from_file_location("_graph_assemble_plan", scripts / "assemble_plan.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(scripts))
-    try:
-        spec.loader.exec_module(module)
-        return module.compute({"plan": plan})
-    finally:
-        sys.path.remove(str(scripts))
+    module = _load_fc_script("assemble_plan.py")
+    return module.compute({"plan": plan})
 
 
 def _routes(request, graph, active, locked_owners=None, altitude_order=None, places_cache=None):
@@ -677,6 +764,9 @@ def _routes(request, graph, active, locked_owners=None, altitude_order=None, pla
                 pending.append(_issue("DEFERRED_FLEET_COUNT", "完整出动数量约束已保留，尚无可联合分配的已知区域作业"))
         return None, None, None, pending
     candidate_args = {k: request[k] for k in ("flight_alt", "uav_ids", "exclude_uavs", "payload") if k in request}
+    eff_payload = _effective_payload(request, graph)
+    if eff_payload:
+        candidate_args["payload"] = eff_payload
     prepared = prepare_candidates(candidate_args)
     places = places_cache if places_cache is not None else (query({"entity": "places"})["places"] if any("place" in j for j in jobs) else [])
     resolved = resolve_jobs({"jobs": jobs, "places": places})
@@ -1110,8 +1200,114 @@ def _reply(graph, variants, state, request):
     return "\n".join(lines)
 
 
-def compute(request):
+def _compute_batch(request):
+    """Concurrently plan multiple independent task-graph groups with per-group failure isolation."""
+    require(request, "input", dict)
+    if set(request) - {"groups", "distinct_uavs", "flight_alt", "search_timeout"}:
+        raise AtomicError("INVALID_ARGUMENT", "批量任务图输入含不支持的字段")
+    groups = require(request.get("groups"), "groups", list)
+    if not 1 <= len(groups) <= 16:
+        raise AtomicError("INVALID_ARGUMENT", "groups 须为 1..16 个分组")
+    distinct_uavs = request.get("distinct_uavs", True)
+    if type(distinct_uavs) is not bool:
+        raise AtomicError("INVALID_ARGUMENT", "distinct_uavs 须为布尔值")
+    places_cache = query({"entity": "places"})["places"]
+    defaults = {k: request[k] for k in ("flight_alt", "search_timeout") if k in request}
+    prepared_reqs = []
+    seen_ids = set()
+    for idx, g in enumerate(groups, 1):
+        require(g, f"groups[{idx}]", dict)
+        gid = g.get("group_id") or f"G{idx}"
+        if not isinstance(gid, str) or not gid.strip() or gid in seen_ids:
+            raise AtomicError("INVALID_ARGUMENT", f"group_id 须为唯一非空字符串: {gid}")
+        seen_ids.add(gid)
+        sub_req = {**defaults, **{k: v for k, v in g.items() if k != "group_id"}}
+        prepared_reqs.append((gid, sub_req))
+
+    def run_group(item):
+        gid, sub_req = item
+        try:
+            res = compute(sub_req, _places_cache=places_cache)
+            return gid, res
+        except AtomicError as exc:
+            status = ("INFEASIBLE" if exc.code in {
+                "NO_FEASIBLE_ALLOCATION", "BUDGET_EXCEEDED", "ALTITUDE_INFEASIBLE", "NO_CANDIDATE", "CANDIDATE_EXCLUDED"
+            } else "NEEDS_DATA" if exc.code in {"MISSING_PARAMETER", "NOT_FOUND", "AMBIGUOUS"} else "INVALID_ARGUMENT")
+            return gid, {
+                "status": "OK",
+                "kind": "task_graph_plan",
+                "planning_status": status,
+                "error": _failure(exc),
+                "_summary": {
+                    "planning_status": status,
+                    "reply": str(exc),
+                    "error": _failure(exc),
+                    "scenarios": [],
+                },
+            }
+
+    workers = min(8, len(prepared_reqs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_group, prepared_reqs))
+
+    group_entries = []
+    summary_groups = []
+    uav_to_groups = {}
+    planned_count = failed_count = 0
+    for gid, res in results:
+        st = res.get("planning_status")
+        if st in ("PLANNED", "CONDITIONAL"):
+            planned_count += 1
+        else:
+            failed_count += 1
+        sum_row = dict(res.get("_summary") or {})
+        sum_row["group_id"] = gid
+        group_uavs = sorted({
+            a["uav_id"]
+            for sc in (sum_row.get("scenarios") or [])
+            for a in (sc.get("assignments") or [])
+            if isinstance(a, dict) and a.get("uav_id")
+        })
+        for uid in group_uavs:
+            uav_to_groups.setdefault(uid, []).append(gid)
+        sum_row["uav_ids"] = group_uavs
+        summary_groups.append(sum_row)
+        group_entries.append({"group_id": gid, **{k: v for k, v in res.items() if k != "_summary"}})
+
+    duplicate_uavs = {uid: gids for uid, gids in sorted(uav_to_groups.items()) if len(gids) > 1} if distinct_uavs else {}
+    overall = ("INFEASIBLE" if planned_count == 0 and failed_count > 0
+               else "PARTIAL" if failed_count > 0
+               else "CONDITIONAL" if any(g.get("planning_status") == "CONDITIONAL" for g in summary_groups)
+               else "PLANNED")
+    return {
+        "status": "OK",
+        "kind": "task_graph_batch_plan",
+        "planning_status": overall,
+        "submitted": False,
+        "validated_for_execution": False,
+        "group_count": len(group_entries),
+        "planned_count": planned_count,
+        "failed_count": failed_count,
+        "duplicate_uavs": duplicate_uavs,
+        "groups": group_entries,
+        "_summary": {
+            "planning_status": overall,
+            "submitted": False,
+            "validated_for_execution": False,
+            "group_count": len(group_entries),
+            "planned_count": planned_count,
+            "failed_count": failed_count,
+            "duplicate_uavs": duplicate_uavs,
+            "budget_scope": "水平转场和覆盖/巡逻长度估计；时间按搜索时限、起降、已知等待及返航预留，未认证完整能耗与现场障碍",
+            "groups": summary_groups,
+        },
+    }
+
+
+def compute(request, _places_cache=None):
     """规划任务图与可达分支，复用原计算链；不注册、不下发、不启动感知。"""
+    if isinstance(request, dict) and "groups" in request:
+        return _compute_batch(request)
     graph = validate(request)
     supplied = require(request.get("constraints", {}), "constraints", dict)
     if set(supplied) - {"fixed_assignments", "allowed_assignments", "single_owner_jobs", "required_drones", "collaboration_mode", "max_uavs_per_job"}:
@@ -1166,7 +1362,8 @@ def compute(request):
                 continue
     request = {**request, "constraints": supplied} if "constraints" in request else request
     variants = scenarios(graph, request.get("observed_events"))
-    places_cache = query({"entity": "places"})["places"]
+    places_cache = _places_cache if _places_cache is not None else query({"entity": "places"})["places"]
+    eff_payload = _effective_payload(request, graph)
     # Validate all explicit executors, even if they appear only in an interface
     # node or an as-yet inactive branch.
     explicit = sorted({n["uav_id"] for n in graph["nodes"] if n.get("uav_id")})
@@ -1183,6 +1380,8 @@ def compute(request):
     selected_records = []
     if explicit:
         args = {k: request[k] for k in ("flight_alt", "exclude_uavs", "payload") if k in request}
+        if eff_payload:
+            args["payload"] = eff_payload
         selected_records = prepare_candidates(dict(args, uav_ids=explicit))["candidates"]
     elif (selected is None
           and not any(n["action"] in GEOMETRY_ACTIONS for n in graph["nodes"])
@@ -1192,6 +1391,8 @@ def compute(request):
         transit_dests = [d for d in transit_dests if d is not None]
         if transit_dests:
             cand_args = {k: request[k] for k in ("flight_alt", "exclude_uavs", "payload") if k in request}
+            if eff_payload:
+                cand_args["payload"] = eff_payload
             cand_args.update(center_lon=transit_dests[0][0], center_lat=transit_dests[0][1])
             cands = prepare_candidates(cand_args)["candidates"]
             req_speed = request.get("speed")
@@ -1262,6 +1463,8 @@ def compute(request):
                 # Enforce range & flight-radius budgets on fully resolved synthesized routes (e.g. transit + geometry or multi-leg branches).
                 existing_viol_keys = {(v.get("code"), v.get("message", "")[:12]) for v in result["violations"]}
                 for uid, info in synth.items():
+                    if info.get("fc_actions_validated") is False:
+                        result["violations"].append(_issue("ACTION_VALIDATION", info.get("fc_validation_error") or f"{uid}合成飞控动作未通过校验"))
                     if not info.get("all_legs_resolved"):
                         continue
                     est_r = info.get("estimated_range_m")
@@ -1274,8 +1477,11 @@ def compute(request):
                     if isinstance(max_d, (int, float)) and isinstance(max_r, (int, float)) and max_d > max_r + 1e-6:
                         if not any(v.get("code") == "FLIGHT_RADIUS" and uid in v.get("message", "") for v in result["violations"]):
                             result["violations"].append(_issue("FLIGHT_RADIUS", f"{uid}目标点距起飞点{max_d:.1f}米超过最大飞行半径{max_r:g}米"))
-                if result["violations"] and result["planning_status"] not in ("INFEASIBLE", "BLOCKED"):
-                    result["planning_status"] = "INFEASIBLE"
+                if result["violations"]:
+                    if any(v.get("code") == "ACTION_VALIDATION" for v in result["violations"]) and result["planning_status"] != "INFEASIBLE":
+                        result["planning_status"] = "BLOCKED"
+                    elif result["planning_status"] not in ("INFEASIBLE", "BLOCKED"):
+                        result["planning_status"] = "INFEASIBLE"
                     synth = {}
                 result["synthesized_actions"] = synth
         except AtomicError as exc:

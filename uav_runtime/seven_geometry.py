@@ -97,6 +97,25 @@ def _prepared(request, candidate_limit=64):
             except AtomicError:
                 candidate["planning_speed"] = 1.2
                 candidate["speed_source"] = "default_1.2"
+    # shortcut: only enforced when explicit flight_alt > 150 m (above normal 50-100 m ops/tests);
+    # upgrade if low-altitude per-sensor slant-range gating is ever needed.
+    if altitude_explicit and altitude > 150.0:
+        sensor_caps = [
+            max(vals) for candidate in candidates
+            for vals in ([float(candidate[k]) for k in (
+                "load_range", "camera_recognition_range",
+                "infrared_detection_range", "lidar_detection_range")
+                if type(candidate.get(k)) in (int, float)
+                and math.isfinite(candidate[k]) and candidate[k] > 0],)
+            if vals
+        ]
+        if sensor_caps and max(sensor_caps) < altitude:
+            best_sensor = max(sensor_caps)
+            raise AtomicError(
+                "ALTITUDE_INFEASIBLE",
+                f"请求侦察/巡逻航高 {altitude:g} m 超过候选机载荷最大有效探测/识别距离上限（最高 {best_sensor:g} m）",
+                max_sensor_range=best_sensor,
+            )
     min_planning = min(candidate["planning_speed"] for candidate in candidates)
     for job in jobs:
         center = require(required(job, "center"), "jobs.center", list)

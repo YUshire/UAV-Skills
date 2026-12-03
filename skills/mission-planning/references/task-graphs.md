@@ -4,15 +4,16 @@
 
 ## 4 步标准执行动作序列（SOP）
 
-1. **查事实（1 轮并行）**：
+1. **查事实（1 轮极简并行）**：
    - 运行模式由 `AGENTS.md` 静态开关决定，禁止调用 `self_check.py` 或预先探测环境。
-   - 并行用 `data-query` 查地点、点名机状态/资源（未点名时查可用候选或由图规划器自动选机）；含相对偏移时读 `spatial-compute` 调 `calc_offset.py`。
-2. **构图并一次规划**：
-   - 将任务图 JSON 写入 `artifacts/requests/tg_<唯一名>.json`，执行：
+   - **合并查库 + 批量偏移**：多地点只调 **1 次** `query_location.py`（`WHERE region_name IN (...)`）；需算多个相对偏移时读 `spatial-compute` 调 **1 次** `calc_offset.py --batch '[...]'`；性能极值/机型筛选**先用 `prepare_candidates(center_lon, center_lat, ...)` 筛周边可达池再排序**，严禁脱离目标坐标全库挑机；区分真垂直起降固定翼用 `uav_model='VTOL'`（`takeoff_mode='vtol'` 全库通用）。
+2. **构图并一次并发规划**：
+   - 单图将任务图 JSON 写入 `artifacts/requests/tg_<唯一名>.json`，执行：
      `uav_runtime/.venv/bin/python uav_runtime/run.py skills/mission-planning/scripts/plan_task_graph.py --input-file artifacts/requests/tg_<唯一名>.json`
+   - **3–5 组独立复杂任务（如各组指定不同机型/速度、各自含 2 段顺序任务或条件分支）必用批量多线程模式（`groups`）**：直接把 `{"groups":[{"group_id":"A", ...}, ..., {"group_id":"E", ...}]}` 写入 **1 份** JSON，调 **1 次** `plan_task_graph.py` 即可在后台多线程并发求解且**单组失败天然隔离、绝不连坐其余组**——**严禁**手写 5–12 个单组文件反复二分重跑！
    - **严禁**再重复跑普通 `--pipeline` 或多次试探 `plan_task_graph`。
    - **纯飞行（`transit`）与超预算硬截断**：`transit` 节点在 `params` 中直接填 `lon`/`lat`（或 `target` 登记地名）后，规划器会自动核算航程、电量并组装 `follow_path` 动作（单机 `uav_ids` 或 `required_drones:1` 会自动绑定到全部节点，未点名纯飞行也可自动选机），无需再手调 `offline-preview.md` 估算。`search`/`patrol` 节点已自带转场段，无需在其前方额外加同坐标 `transit`；“等待下一步指令”在任务末尾按 `hover`（不返航）处理，在中段出现时如实标注时长待人工指令确定，严禁自行编造秒数。一旦返回超预算（`INFEASIBLE`），立刻止损按超预算交付，禁止手算大圆距离、禁止反事实假设、禁止再套跑 `--pipeline`。
-   - 若工具返回 `INFEASIBLE` / `BLOCKED` / `TIME_RESERVATION`，直接读 [diagnostics.md](diagnostics.md) 按表处置（如 `retained_uav_ids` 非空或需查周边替代机，调 1 次 `prepare_candidates`）。**严禁止损循环**：当 `prepare_candidates(center_lon, center_lat)` 返回无符合机型要求的 `reachable_lb=true` 候选、或机型/属性交集为空时，最多规划 1 次备选即停止，**严禁**逐架换机号重写 JSON 试跑！
+   - 若工具返回 `INFEASIBLE` / `BLOCKED` / `TIME_RESERVATION`，直接读 [diagnostics.md](diagnostics.md) 按表处置（仅当任务参数本身物理合理、只是点名机 `CANDIDATE_EXCLUDED` 且 `retained_uav_ids` 非空或需查周边替代机时，调 1 次 `prepare_candidates`；**若因物理性能硬冲突、`ALTITUDE_INFEASIBLE` 超载荷探测/升限上限、指定系列全库无满足条件或载荷交集为空导致失败，立刻停止并按模板 B 拦截反问，严禁换机生成备选或输出动作 JSON，严禁逐架换机号重写 JSON 试跑**）。
 3. **目标校验（仅带检测目标时）**：
    - 读 `target-detection/SKILL.md`，用 `summary.task_keys`（或对应分支 `summary.scenarios[*].task_key`）作 `search_id`，仅对带检测目标的搜索执行机调 `validate_targets.py`。
    - **扫描对象（战壕/道路）放在 `scan` 节点，绝不塞进 `targets`。**
@@ -46,7 +47,7 @@
 - **模糊/动态语义默认建模约定（禁止发散与反复改图）**：
   - **未点名机号**：用户仅说“找架续航较好/空闲的无人机”而未指定机号时，**省略顶层 `uav_ids` 与节点 `uav_id`**，让规划器自动在全部可达机中择优（避免手选单机漏掉默认航高即可行的更近机）；
   - **载荷保真**：用户未明确指定载荷（如仅说“扫描战壕”未提激光雷达）时，严禁擅自加 `payload` 过滤；
-  - **区域形状、尺寸与“逐圈/保持链路”**：用户指定了区域形状并给出尺寸时完全以用户为准覆盖登记区；**指定了形状但缺对应尺寸（或 null）时，无论是否与登记区形状相同，直接反问补齐、不做规划**；“某地周围 N 米内”默认以该地登记区域中心为圆心、半径 `N` 米圆形；圆形“逐圈/环形逐圈”按边界绕飞或 `partition_mode:"sector"` 正常规划，“保持链路”作运行前提不拦截；
+  - **区域形状、尺寸与“保持链路/载荷交集/性能硬冲突”**：用户指定了区域形状并给出尺寸时完全以用户为准覆盖登记区；**指定了形状但缺对应尺寸（或 null）时，无论是否与登记区形状相同，直接反问补齐、不做规划**；“某地周围 N 米内”默认以该地登记区域中心为圆心、半径 `N` 米圆形；“保持链路”作运行前提不拦截（但**螺旋/自圆心向外逐圈/单机圆面逐圈覆盖、多目标去重计数、显式限时搜索，以及升限/抗风自相矛盾或高空侦察巡逻航高超载荷有效探测上限等性能硬冲突**须在第零步直接按模板 B 拦截，禁止建图、禁止换机兜底）；工具会自动从 `photo`/`scan(激光)`/`set_mode` 推导隐含载荷并与顶层 `payload` 取**交集**，若无可达交集机（如激光雷达与高清相机互斥），按实阻断/反问，禁止静默派单载荷机替代；
   - “多目标分头找”直接按给定区域与机组各建 1 个 `search` 节点（未把目标逐一绑死到特定区域时，各搜索节点均挂全部待找目标列表）；
   - “确认找到后由能接手的那架跟着，其余继续搜”直接建省略 `uav_id` 的 `track` 节点并用 `on:"found"` 连接即可，未明确的跟踪执行机/时长交由工具自动标 `pending`（`NEEDS_EXECUTOR`/`NEEDS_DURATION`/`RUNTIME_TRAJECTORY`），**禁止**脑补续搜节点（如 `S1b/S2b`）或在思考中反复推翻建模方案。
 

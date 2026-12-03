@@ -254,6 +254,16 @@ def prepare_candidates(data):
             '_summary': summary}
 
 
+def _max_sensor_range(row):
+    vals = [
+        float(row[k]) for k in (
+            'load_range', 'camera_recognition_range',
+            'infrared_detection_range', 'lidar_detection_range')
+        if type(row.get(k)) in (int, float) and math.isfinite(row[k]) and row[k] > 0
+    ]
+    return max(vals) if vals else None
+
+
 def _candidate_briefs(candidates, center, limit=15, preserve_order=False):
     """Build compact, reachability-ranked candidate summaries to avoid large artifact reads."""
     items = []
@@ -271,6 +281,9 @@ def _candidate_briefs(candidates, center, limit=15, preserve_order=False):
             'max_endurance_min': row.get('max_endurance'),
             'max_altitude_m': row.get('max_altitude'),
             'cruise_speed_mps': row.get('cruise_speed'),
+            'max_wind_speed_mps': row.get('max_wind_speed'),
+            'load_range_m': row.get('load_range'),
+            'max_sensor_range_m': _max_sensor_range(row),
             'battery_pct': row.get('battery_level'),
             'max_flight_radius_m': mfr,
             'range_budget_m': round(rb, 1) if isinstance(rb, (int, float)) else rb,

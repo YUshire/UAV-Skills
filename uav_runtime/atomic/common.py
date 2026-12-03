@@ -172,6 +172,24 @@ def compact_stdout_payload(payload, max_chars=9600):
                 }
                 if sc_acts:
                     extracted[sc.get("scenario_id") or f"S{len(extracted) + 1}"] = sc_acts
+    groups = comp_sum.get("groups")
+    if isinstance(groups, list):
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            gid = grp.get("group_id") or f"G{len(extracted) + 1}"
+            for sc in grp.get("scenarios") or []:
+                if not isinstance(sc, dict):
+                    continue
+                asgs = sc.get("assignments")
+                if isinstance(asgs, list):
+                    sc_acts = {
+                        a["uav_id"]: a.pop("actions")
+                        for a in asgs
+                        if isinstance(a, dict) and "uav_id" in a and "actions" in a
+                    }
+                    if sc_acts:
+                        extracted[f"{gid}:{sc.get('scenario_id') or 'B1'}"] = sc_acts
     if not extracted:
         return payload
     actions_path = ARTIFACTS / "atomic" / f"actions_view-{uuid.uuid4().hex[:12]}.json"

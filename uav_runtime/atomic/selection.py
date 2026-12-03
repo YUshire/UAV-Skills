@@ -14,6 +14,17 @@ def _ids(value, name):
     return value
 
 
+def _payload_matches(req_item, installed):
+    text = str(req_item).strip()
+    if text in ("高清", "高清相机", "高清拍照", "拍照", "相机", "可见光"):
+        return "高清" in installed
+    if text in ("红外", "红外相机", "热成像", "红外探测"):
+        return "红外" in installed
+    if text in ("激光", "激光雷达", "激光扫描"):
+        return "激光雷达" in installed
+    return text in installed
+
+
 def _str_filter(value, name):
     if value is None:
         return None
@@ -93,7 +104,7 @@ def compute(data):
             if not isinstance(installed, str):
                 reasons.append("载荷记录无效")
             else:
-                reasons.extend(f"缺少载荷：{item}" for item in payload if item not in installed)
+                reasons.extend(f"缺少载荷：{item}" for item in payload if not _payload_matches(item, installed))
             if model_filter and str(row.get("uav_model") or "").strip().casefold() not in model_filter:
                 reasons.append("机型不匹配")
             if takeoff_filter and str(row.get("takeoff_mode") or "").strip().casefold() not in takeoff_filter:
@@ -118,8 +129,14 @@ def compute(data):
         item["range_budget"] = available_range_m(numbers["flight_remain"], battery, reserve)
         item["time_budget"] = available_time_s(numbers["max_endurance"], battery, reserve)
         candidates.append(item)
+    scope = [
+        row for row in records.values()
+        if (not model_filter or str(row.get("uav_model") or "").strip().casefold() in model_filter)
+        and (not takeoff_filter or str(row.get("takeoff_mode") or "").strip().casefold() in takeoff_filter)
+        and (not series_filter or str(row.get("uav_series") or "").strip().casefold() in series_filter)
+    ] or list(records.values())
     altitudes = []
-    for row in records.values():
+    for row in scope:
         try:
             value = finite(row.get("max_altitude"), "max_altitude")
         except AtomicError:
@@ -131,7 +148,10 @@ def compute(data):
         raise AtomicError("CANDIDATE_EXCLUDED", "指定无人机未通过筛选", excluded=excluded,
                           max_recorded_altitude=max_recorded_altitude)
     if not candidates:
-        raise AtomicError("NO_CANDIDATE", "没有合格候选机", excluded=excluded,
+        msg = "没有合格候选机"
+        if explicit_alt and max_recorded_altitude is not None and max_recorded_altitude < altitude:
+            msg += f"；当前机型/系列记录中的最高升限为 {max_recorded_altitude:g} m，低于请求的 {altitude:g} m"
+        raise AtomicError("NO_CANDIDATE", msg, excluded=excluded,
                           max_recorded_altitude=max_recorded_altitude)
     summary = {"candidates": [{"uav_id": row["uav_id"], "range_budget": row["range_budget"],
                                 "time_budget": row["time_budget"], "max_altitude": row["max_altitude"],

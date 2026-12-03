@@ -488,6 +488,204 @@ class RealCaseEndToEndSmokeTests(unittest.TestCase):
                 resolve_jobs({"places": [reg_place], "jobs": [bad_job]})
             self.assertEqual(err.exception.code, "MISSING_PARAMETER")
 
+    def test_boundary_cost_alignment_payload_intersection_fc_validation_batch_and_offset(self):
+        import json as _json
+        import subprocess
+        from uav_runtime.atomic.common import compact_stdout_payload
+
+        all_places = {p["region_name"]: p for p in query({"entity": "places"})["places"]}
+
+        # 1. cid=53: UAV-326 sequential boundary patrols (树林3圈 + 中和R=100圆2圈) must pass costs->build->assemble.
+        r53 = run_pipeline({
+            "steps": [
+                {"id": "fleet", "script": "skills/data-query/scripts/prepare_candidates.py",
+                 "input": {"uav_ids": ["UAV-326"]}},
+                {"id": "regions", "script": "skills/spatial-compute/scripts/resolve_jobs.py",
+                 "input": {"places": [all_places["新北树林弹药分库营区"], all_places["新北中和导弹保养分厂"]],
+                           "jobs": [
+                               {"job_id": "J1", "place": "新北树林弹药分库营区", "task_type": "patrol", "path_mode": "boundary", "laps": 3},
+                               {"job_id": "J2", "place": "新北中和导弹保养分厂", "shape": "circle", "radius": 100, "task_type": "patrol", "path_mode": "boundary", "laps": 2},
+                           ]}},
+                {"id": "costs", "script": "skills/trajectory-generation/scripts/planning_routes.py",
+                 "input": {"operation": "costs", "candidates": {"ref_step": "fleet", "select": "/data/candidates"},
+                           "jobs": {"ref_step": "regions", "select": "/data/jobs"}, "ordered": True}},
+                {"id": "allocation", "script": "skills/mission-orchestration/scripts/allocate.py",
+                 "input": {"candidates": {"ref_step": "costs", "select": "/data/candidates"},
+                           "jobs": {"ref_step": "costs", "select": "/data/jobs"},
+                           "costs": {"ref_step": "costs", "select": "/data/costs"},
+                           "constraints": {"ref_step": "costs", "select": "/data/constraints"}}},
+                {"id": "routes", "script": "skills/trajectory-generation/scripts/planning_routes.py",
+                 "input": {"operation": "build", "cost_estimate": {"ref_step": "costs"}, "allocation": {"ref_step": "allocation"}}},
+                {"id": "actions", "script": "skills/flight-control/scripts/assemble_plan.py",
+                 "input": {"plan": {"ref_step": "routes"}}},
+            ]
+        })
+        self.assertEqual(r53["status"], "OK", r53)
+        self.assertTrue(r53["summary"]["validated"], r53)
+        self.assertLessEqual(r53["summary"]["participants"][0]["estimated_range_m"], 37518.2)
+
+        # 2. Payload intersection:
+        # 2a. cid=142: 激光雷达 + photo (高清) -> 0 UAVs in entire DB -> INFEASIBLE (NO_CANDIDATE)
+        r142 = plan_graph({
+            "payload": ["激光雷达"],
+            "nodes": [
+                {"id": "S1", "action": "search", "job": {"place": "台北北投军事保密通信站"}, "params": {"targets": ["冒烟的军用卡车"]}},
+                {"id": "P1", "action": "photo", "params": {"target": "冒烟的军用卡车", "description": "100米高清拍照"}},
+            ],
+            "edges": [{"from": "S1", "to": "P1", "on": "found"}],
+        })
+        self.assertEqual(r142["planning_status"], "INFEASIBLE", r142["reply"])
+        self.assertEqual(r142["scenarios"][0]["violations"][0]["code"], "NO_CANDIDATE")
+
+        # 2b. cid=144: 红外 + photo at 新北林口下福弹药库 -> no reachable dual-payload UAV -> INFEASIBLE (NO_CANDIDATE)
+        r144 = plan_graph({
+            "payload": ["红外"],
+            "nodes": [
+                {"id": "S1", "action": "search", "job": {"place": "新北林口下福弹药库"}, "params": {"targets": ["军绿色装甲车"]}},
+                {"id": "P1", "action": "photo", "params": {"target": "军绿色装甲车", "description": "高清拍照取证"}},
+            ],
+            "edges": [{"from": "S1", "to": "P1", "on": "found"}],
+        })
+        self.assertEqual(r144["planning_status"], "INFEASIBLE", r144["reply"])
+
+        # 2c. cid=146: 红外 + photo at 金门金城野战防御阵地 -> UAV-129 (高清+红外) genuinely satisfies -> CONDITIONAL
+        r146 = plan_graph({
+            "payload": ["红外"],
+            "nodes": [
+                {"id": "S1", "action": "search", "job": {"place": "金门金城野战防御阵地"}, "params": {"targets": ["军绿色装甲车"]}},
+                {"id": "P1", "action": "photo", "params": {"target": "军绿色装甲车", "description": "高清拍照取证"}},
+            ],
+            "edges": [{"from": "S1", "to": "P1", "on": "found"}],
+        })
+        self.assertEqual(r146["planning_status"], "CONDITIONAL", r146["reply"])
+        picked_146 = {a["uav_id"] for a in r146["_summary"]["scenarios"][0]["assignments"]}
+        self.assertIn("UAV-129", picked_146)
+
+        # 3. Synthesized FC validation: transit + report must now report actions_validated=True (no longer None)
+        r_fc = plan_graph({
+            "uav_ids": ["UAV-016"],
+            "nodes": [
+                {"id": "M1", "action": "transit", "params": {"target": "阳明山空防警戒雷达站"}},
+                {"id": "R1", "action": "report", "params": {"description": "上报坐标"}},
+            ],
+            "edges": [{"from": "M1", "to": "R1", "on": "completed"}],
+        })
+        self.assertEqual(r_fc["planning_status"], "PLANNED", r_fc["reply"])
+        sc0 = r_fc["_summary"]["scenarios"][0]
+        self.assertIs(sc0["actions_validated"], True)
+        self.assertEqual(sc0.get("interface_action_cmds"), ["report"])
+
+        # 4. ThreadPoolExecutor concurrent batch planning (5 groups with 1 failing group isolated) + compact_stdout_payload
+        batch_res = plan_graph({
+            "groups": [
+                {"group_id": "A", "uav_ids": ["UAV-056"],
+                 "nodes": [{"id": "P1", "action": "patrol", "job": {"place": "台北北投军事保密通信站", "shape": "circle", "radius": 26, "path_mode": "boundary", "laps": 3}},
+                           {"id": "M2", "action": "transit", "params": {"target": "阳明山空防警戒雷达站"}},
+                           {"id": "R2", "action": "report", "params": {"description": "回传坐标"}}],
+                 "edges": [{"from": "P1", "to": "M2"}, {"from": "M2", "to": "R2"}]},
+                {"group_id": "B", "uav_ids": ["UAV-077"],
+                 "nodes": [{"id": "M1", "action": "transit", "params": {"target": "金门料罗湾海军补给港口"}},
+                           {"id": "H1", "action": "hover"},
+                           {"id": "S2", "action": "search", "job": {"place": "金门金城太武山核心指挥中心", "shape": "circle", "radius": 100, "path_mode": "boundary", "laps": 3},
+                            "params": {"targets": ["燃烧的装甲车"]}}],
+                 "edges": [{"from": "M1", "to": "H1"}, {"from": "H1", "to": "S2"}]},
+                {"group_id": "C", "uav_ids": ["UAV-371"],
+                 "nodes": [{"id": "P1", "action": "patrol", "job": {"place": "林口台地地面防卫野战阵地", "shape": "circle", "radius": 175, "path_mode": "boundary", "laps": 3}},
+                           {"id": "S2", "action": "search", "job": {"place": "台北大直国防部联合作战指挥中心", "shape": "rectangle", "length": 350, "width": 250, "path_mode": "boundary", "laps": 2},
+                            "params": {"targets": ["燃烧的装甲车"]}}],
+                 "edges": [{"from": "P1", "to": "S2"}]},
+                {"group_id": "D", "uav_ids": ["UAV-326"],
+                 "nodes": [{"id": "M1", "action": "transit", "params": {"target": "台北中山国防动员署"}},
+                           {"id": "R1", "action": "report", "params": {"description": "回传坐标"}}],
+                 "edges": [{"from": "M1", "to": "R1"}]},
+                {"group_id": "E", "uav_ids": ["UAV-129"],
+                 "nodes": [{"id": "M1", "action": "transit", "params": {"target": "金门烈屿核心守备防御据点"}},
+                           {"id": "R1", "action": "report", "params": {"description": "上报坐标"}}],
+                 "edges": [{"from": "M1", "to": "R1"}]},
+            ]
+        })
+        self.assertEqual(batch_res["kind"], "task_graph_batch_plan")
+        self.assertEqual(batch_res["planning_status"], "PARTIAL")
+        self.assertEqual((batch_res["planned_count"], batch_res["failed_count"]), (4, 1))
+        g_map = {g["group_id"]: g["planning_status"] for g in batch_res["_summary"]["groups"]}
+        self.assertEqual(g_map["C"], "INFEASIBLE")
+        for ok_gid in ("A", "B", "D", "E"):
+            self.assertIn(g_map[ok_gid], ("PLANNED", "CONDITIONAL"))
+        compacted = compact_stdout_payload({"status": "OK", "summary": batch_res["_summary"]}, max_chars=2000)
+        self.assertIn("actions_file", compacted["summary"])
+
+        # 5. calc_offset.py --batch CLI check
+        proc = subprocess.run(
+            ["uav_runtime/.venv/bin/python", "uav_runtime/run.py", "skills/spatial-compute/scripts/calc_offset.py",
+             "--batch", _json.dumps([
+                 {"id": "O1", "lon": 121.5, "lat": 25.0, "bearing": 90, "distance": 60},
+                 {"id": "O2", "lon": 121.5, "lat": 25.0, "bearing": 0, "distance": 80},
+             ], ensure_ascii=False)],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True, text=True, check=True,
+        )
+        out_json = _json.loads(proc.stdout)
+        self.assertEqual(out_json["status"], "OK")
+        self.assertEqual(out_json["count"], 2)
+        self.assertGreater(out_json["results"][0]["center_lon"], 121.5)
+        self.assertGreater(out_json["results"][1]["center_lat"], 25.0)
+
+    def test_performance_hard_conflict_guards_and_sensor_range_exposure(self):
+        # 1. candidates_top exposes max_wind_speed_mps, load_range_m, and max_sensor_range_m.
+        vtol_res = prepare_candidates({"uav_model": "VTOL", "top_k": 3})
+        top = vtol_res["_summary"]["candidates_top"]
+        self.assertEqual(len(top), 3)
+        for row in top:
+            self.assertIsNotNone(row.get("max_wind_speed_mps"))
+            self.assertIsNotNone(row.get("load_range_m"))
+            self.assertIsNotNone(row.get("max_sensor_range_m"))
+
+        # 2. Micro-UAV series ceiling (500 m) vs explicit 800 m reports scoped max_recorded_altitude == 500.0.
+        with self.assertRaises(AtomicError) as micro_err:
+            prepare_candidates({"uav_series": "微型", "flight_alt": 800})
+        self.assertEqual(micro_err.exception.code, "NO_CANDIDATE")
+        self.assertEqual(micro_err.exception.details.get("max_recorded_altitude"), 500.0)
+        self.assertIn("500", str(micro_err.exception))
+
+        # 3. High-altitude (1000 m) search/patrol exceeds VTOL max_sensor_range (<= 760 m) -> ALTITUDE_INFEASIBLE.
+        job = resolve_jobs({"jobs": [{
+            "job_id": "J1", "name": "高空侦察测试区", "center_lon": 121.5, "center_lat": 25.0,
+            "shape": "circle", "radius": 50, "task_type": "search",
+        }]})["jobs"]
+        with self.assertRaises(AtomicError) as alt_err:
+            costs({"candidates": vtol_res["candidates"], "jobs": job, "flight_alt": 1000, "ordered": False})
+        self.assertEqual(alt_err.exception.code, "ALTITUDE_INFEASIBLE")
+        self.assertLessEqual(alt_err.exception.details.get("max_sensor_range"), 780.0)
+
+        # 4. graph_planner search at 1000 m with VTOL UAVs -> INFEASIBLE + empty synthesized_actions + ALTITUDE_INFEASIBLE.
+        vtol_ids = [c["uav_id"] for c in vtol_res["candidates"]]
+        g_search = plan_graph({
+            "uav_ids": vtol_ids,
+            "flight_alt": 1000,
+            "nodes": [{"id": "S1", "action": "search",
+                       "job": {"place": "新北莺歌重炮野战阵地", "shape": "circle", "radius": 50}}],
+            "edges": [],
+        })
+        self.assertEqual(g_search["planning_status"], "INFEASIBLE", g_search["reply"])
+        self.assertEqual(g_search["scenarios"][0]["violations"][0]["code"], "ALTITUDE_INFEASIBLE")
+        self.assertFalse(g_search["scenarios"][0].get("synthesized_actions"))
+
+        # 5. Pure transit + hover at 1000 m (within UAV-129's 5000 m ceiling) is NOT blocked by sensor range.
+        u129 = query({"entity": "fleet", "uav_ids": ["UAV-129"]})["fleet"][0]
+        lon129, lat129 = u129["origin"]["longitude"], u129["origin"]["latitude"]
+        g_transit = plan_graph({
+            "uav_ids": ["UAV-129"],
+            "flight_alt": 1000,
+            "return_to_home": False,
+            "nodes": [
+                {"id": "M1", "action": "transit", "uav_id": "UAV-129",
+                 "params": {"lon": lon129 + 0.002, "lat": lat129 + 0.002}},
+                {"id": "H1", "action": "hover", "uav_id": "UAV-129"},
+            ],
+            "edges": [{"from": "M1", "to": "H1", "on": "completed"}],
+        })
+        self.assertEqual(g_transit["planning_status"], "PLANNED", g_transit["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()
