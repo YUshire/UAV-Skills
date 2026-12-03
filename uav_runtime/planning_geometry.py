@@ -13,6 +13,27 @@ def lon_lat(waypoint):
     return waypoint["longitude"], waypoint["latitude"]
 
 
+def _nearest_ring_index(waypoints, ref_lon_lat):
+    """Return index of the vertex on a closed ring closest to ref_lon_lat."""
+    ring = waypoints[:-1]
+    cos_lat = math.cos(math.radians(ref_lon_lat[1]))
+    return min(
+        range(len(ring)),
+        key=lambda i: ((ring[i]["longitude"] - ref_lon_lat[0]) * cos_lat) ** 2
+        + (ring[i]["latitude"] - ref_lon_lat[1]) ** 2,
+    )
+
+
+def _is_unanchored_closed_boundary(job, waypoints):
+    return (
+        job_path_mode(job) == "boundary"
+        and not job.get("partition_kind")
+        and not job.get("entry_side")
+        and len(waypoints) >= 2
+        and lon_lat(waypoints[0]) == lon_lat(waypoints[-1])
+    )
+
+
 def job_radius(job):
     """Farthest horizontal distance from the job centre to its action area."""
     if job["shape"] == "circle":
@@ -152,8 +173,20 @@ def cost_geometry(prepared, routes=None, work_range=None):
         costs["work_range_by_uav"][uid] = cand_work
         costs["work_time_by_uav"][uid] = [w / cand_work_speed for w in cand_work]
         home = lon_lat(candidate["origin"])
-        entries = [home] + [lon_lat(route["waypoints"][0]) for route in routes]
-        exits = [home] + [lon_lat(route["waypoints"][-1]) for route in routes]
+        entries, exits = [home], [home]
+        for route, job in zip(routes, prepared["jobs"]):
+            wps = route["waypoints"]
+            if _is_unanchored_closed_boundary(job, wps):
+                anchor = lon_lat(wps[_nearest_ring_index(wps, home)])
+                entries.append(anchor)
+                exits.append(anchor)
+            elif (job["task_type"] == "search" and job_path_mode(job) == "coverage"
+                  and not job.get("partition_kind") and not job.get("entry_side")):
+                entries.append(lon_lat(wps[0]))
+                exits.append(tuple(job["center"]))
+            else:
+                entries.append(lon_lat(wps[0]))
+                exits.append(lon_lat(wps[-1]))
         distances = []
         for i, end_of_previous_job in enumerate(exits):
             row = []
@@ -234,14 +267,10 @@ def build_steps(prepared, ordered, origin, altitude, timeout, work_speed=None, i
         route = region_route(zone, altitude, task_type, lane)
         waypoints = route["waypoints"]
         pkind = zone.get("partition_kind")
-        if (mode == "boundary" and not pkind and not zone.get("entry_side")
-                and len(waypoints) >= 2 and lon_lat(waypoints[0]) == lon_lat(waypoints[-1])):
+        if _is_unanchored_closed_boundary(zone, waypoints):
             # Unanchored closed boundary: enter at the ring vertex closest to approach position.
             ring = waypoints[:-1]
-            cos_lat = math.cos(math.radians(previous[1]))
-            best = min(range(len(ring)),
-                       key=lambda i: ((ring[i]["longitude"] - previous[0]) * cos_lat) ** 2
-                       + (ring[i]["latitude"] - previous[1]) ** 2)
+            best = _nearest_ring_index(waypoints, previous)
             waypoints = ring[best:] + ring[:best] + [ring[best]]
         transfer = direct_route(previous, lon_lat(waypoints[0]), altitude)
         transit_range += transfer["one_way_distance"]

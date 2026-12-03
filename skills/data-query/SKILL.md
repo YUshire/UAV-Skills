@@ -34,8 +34,8 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/data-query/scripts/query_
 - `--sql` 仅允许单条 `SELECT` / `WITH … SELECT`（外层双引号、内层单引号），每个脚本只能查自己的表。`uav_status` **没有 `alias` 和 `max_flight_radius`**。
 - 禁止 `PRAGMA`/`sqlite_master` 枚举，禁止写入，禁止用宽泛 `LIKE`+`LIMIT` 决定地点或拿 `LIMIT` 样本冒充全机队。
 - 地点多命中先结合地域/上下文收窄，仍有多个才列出询问；简称未命中再结合地域定向查；“默认位置”查 `alias LIKE '%默认位置%'`。
-- **同机多条件先查交集**：同一架机需同时满足多段筛选条件（如“续航最长”叠加“电量充足的小型机”，或“VTOL机型”叠加“轻型机”）时，必须先查库核验是否存在同时满足的交集机型；**一旦核验交集为空或周边 `prepare_candidates(reachable_lb=true)` 无满足条件的候选机，立即定性为原约束冲突**，最多按最接近的可达备选机一次性规划并说明差异待确认（或直接反问），严禁反复翻全表、争论字段定义或逐架换机号写 JSON 试跑。
-- **按性能极值选机先筛周边**：遇到“抗风最高 / 续航最长 / 电量最高 / 升限最高 / 巡航速度最高 / 轻型机 / VTOL”等未点名选机时，**优先用 `prepare_candidates(center_lon, center_lat, uav_model/takeoff_mode/uav_series, sort_by, top_k)` 一次筛出周边可达的 Top-K 机号**（“轻型机”传 `uav_series:"轻型"`，“垂直起降机型”传 `takeoff_mode:"vtol"` 或 `uav_model:"VTOL"`）；仅需抗风等扩展字段排序时，先用 `prepare_candidates(center_lon, center_lat)` 筛出周边 `reachable_lb=true` 的入围机号，再只对这批机号用 `WHERE uav_id IN (...)` 查 `uav_resource` 排序。严禁不加范围拉全表 414 架。
+- **同机多条件与硬冲突先查交集**：同一架机需同时满足多段筛选条件（如“续航最长”叠加“电量充足的小型机”，或“VTOL机型”叠加“轻型机”，或显式抗风/升限/高空探测要求）时，必须先查库核验是否存在同时满足的交集机型；**一旦核验交集为空、明确存在物理性能硬冲突（如升限/抗风自相矛盾、系列最高升限低于所需航高、高空侦察/巡逻航高超出 `max_sensor_range_m` 有效探测上限）或周边 `prepare_candidates(reachable_lb=true)` 无满足条件的候选机，立即按模板 B 直接拦截反问、严禁换机生成备选或输出动作 JSON**（仅当任务参数物理合法且仅某点名机号非空闲/低电/超半径时，才可查 1 次周边合法替代机），严禁反复翻全表、争论字段定义或逐架换机号写 JSON 试跑。
+- **按性能极值选机先筛周边**：遇到“抗风最高 / 续航最长 / 电量最高 / 升限最高 / 巡航速度最高 / 轻型机 / VTOL”等未点名选机时，**优先用 `prepare_candidates(center_lon, center_lat, uav_model/uav_series, sort_by, top_k)` 一次筛出周边可达的 Top-K 机号**（“轻型机”传 `uav_series:"轻型"`，“垂直起降机型/VTOL”传 `uav_model:"VTOL"`，因全库 `takeoff_mode` 均为 `vtol` 无区分度）；仅需抗风/角速度/下沉速度等扩展字段排序时，先用 `prepare_candidates(center_lon, center_lat)` 筛出周边 `reachable_lb=true` 的入围机号，再只对这批机号用 `WHERE uav_id IN (...)` 查 `uav_resource` 排序。**严禁不加目标坐标全库盲挑性能极值机（会导致挑出几百公里外不可达机）。**
 
 ## 2. 合格候选机与预算筛选（`prepare_candidates.py`）
 ```bash
@@ -45,7 +45,7 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/data-query/scripts/prepar
 ```
 - 可选字段：`uav_ids`、`exclude_uavs`、`payload`（字符串数组，全部同时满足，如 `["红外"]`）、`uav_model`（如 `"VTOL"`/`"MR"`）、`takeoff_mode`（如 `"vtol"`）、`uav_series`（如 `"轻型"`/`"小型"`）、`sort_by`（`"dist_m"|"battery_level"|"max_endurance"|"max_altitude"|"cruise_speed"|"range_budget"`）、`top_k`（`1..64`）、`flight_alt`（未指定时省略，默认 `min(50 m, max_altitude)`）、`center_lon`/`center_lat`（成对，未点名时做附近与坐标转换预筛）、`job_radius_m`。
 - 预筛自动核对：空闲、电量 >30%、健康度 >60、剩余航程有效、载荷/机型/升限满足；预算由工具扣除返航预留（至少 20%），不手工二次折减。点名机不满足返回 `CANDIDATE_EXCLUDED`（附 `available_candidates` 与 `max_recorded_altitude`）。
-- **直接复用 `summary.candidates_top`（禁止拆读 `candidates-*.json`）**：返回摘要已按可达性与排序规则给出精简信息（含 `uav_id`/`uav_model`/`uav_series`/`takeoff_mode`/`payload`/`max_endurance_min`/`max_altitude_m`/`cruise_speed_mps`/`battery_pct`/`dist_m`/`max_flight_radius_m`/`range_budget_m`/`time_budget_s`/`reachable_lb`）；给出周边替代机或选出 Top-K 机时**仅选用 `reachable_lb=true` 的机号**，严禁 `read_file` 或 `python -c` 解析候选大产物。
+- **直接复用 `summary.candidates_top`（禁止拆读 `candidates-*.json`）**：返回摘要已按可达性与排序规则给出精简信息（含 `uav_id`/`uav_model`/`uav_series`/`takeoff_mode`/`payload`/`max_endurance_min`/`max_altitude_m`/`cruise_speed_mps`/`max_wind_speed_mps`/`load_range_m`/`max_sensor_range_m`/`battery_pct`/`dist_m`/`max_flight_radius_m`/`range_budget_m`/`time_budget_s`/`reachable_lb`）；给出周边替代机或选出 Top-K 机时**仅选用 `reachable_lb=true` 的机号**，严禁 `read_file` 或 `python -c` 解析候选大产物。
 
 ## 3. 字段语义与异常
 - **语义铁律**：状态库坐标是**登记起飞点**（不是飞行实时位置）；电量/健康/剩余航程是快照记录（每次重查不复用旧对话）；`max_speed` 是上限而非默认巡航速度；地点入口坐标 ≠ 登记区域中心；载荷名称 ≠ 探测距离 ≠ 实际识别能力。

@@ -7,10 +7,13 @@ description: 【空间换算】负责：相对方位距离偏移（calc_offset�
 
 所有坐标为 WGS84 经纬度，距离、尺寸、高度单位为米；返回值直接使用，**不手算、不取整**。
 
-## 1. 相对位置偏移（`calc_offset.py`）
+## 1. 相对位置偏移（`calc_offset.py`，支持单点与 `--batch`）
 ```bash
 uav_runtime/.venv/bin/python uav_runtime/run.py skills/spatial-compute/scripts/calc_offset.py \
   --lon <参考点经度> --lat <参考点纬度> --bearing <方位角> --distance <距离m>
+# 多点批量一次算完：
+uav_runtime/.venv/bin/python uav_runtime/run.py skills/spatial-compute/scripts/calc_offset.py \
+  --batch '[{"id":"A1","lon":121.2,"lat":25.0,"bearing":45,"distance":65}]'
 ```
 - `--bearing`（顺时针，正北 0°）：北 `0`、东北 `45`、东 `90`、东南 `135`、南 `180`、西南 `225`、西 `270`、西北 `315`。`--distance > 0`，`--alt` 不传。
 - **相对基准规则**：
