@@ -1,11 +1,11 @@
 ---
 name: target-detection
-description: 【目标清单与感知】负责：带目标搜索的目标清单构造与格式校验（validate_targets），以及单项感知启停/进度查询/发现通知。不负责：无目标探索、纯巡逻、或扫描对象（战壕/道路归 task-graphs）。
+description: 【目标清单与感知】负责：带目标搜索的目标清单构造与格式校验（validate_targets），以及单项感知启停/进度查询/发现通知。不负责：纯巡逻、或扫描对象（战壕/道路归 task-graphs）。
 ---
 
 # 目标清单与感知
 
-> 目标清单构造与校验仅用本页；**仅单项开启/更新/停止识别、查进度或中央下发前启动感知**再读 [online-perception.md](references/online-perception.md)。单项感知不生成飞行动作；无目标探索/建图与纯巡逻**不构造目标清单、不调本脚本**。
+> 目标清单构造与校验仅用本页；**仅单项开启/更新/停止识别、查进度或中央下发前启动感知**再读 [online-perception.md](references/online-perception.md)。单项感知不生成飞行动作；纯巡逻（`patrol`）**不构造目标清单、不调本脚本**；而凡属**搜索任务（`search`）**或含“发现目标后…”条件逻辑，**必须有明确且符合常识的搜索目标**（缺目标或目标违背物理常识须在 `mission-planning` 第零步直接拦截，严禁按“无目标探索”放行）。
 
 ## 目标校验 SOP（3 步）
 
@@ -18,7 +18,7 @@ description: 【目标清单与感知】负责：带目标搜索的目标清单�
    - `target_id`：清单内唯一，1..80 位 `[A-Za-z0-9_-]`；同类不同外观拆成不同 `target_id`。
    - `category`：1..100 字符非空英文粗类别（常见 COCO 如 `person/car/truck/bicycle/backpack/handbag/suitcase`；非常见目标如头盔、纸箱、购物袋、火源、火炮、热源等填最贴近的简洁英文词，颜色/外观/移动状态全部写入中文 `description`）。
    - **不支持数量去重**：禁止复制多条相同描述的条目来冒充“至少找到 N 个”；不同外观的多目标不受此限。“扫描战壕/道路”属扫描对象，走 `task-graphs.md` 的 `scan` 节点，不塞进 `targets`。
-2. **仅对实际承担带目标搜索的执行机调用校验**（不要对纯巡逻机或无目标探索机调用）：
+2. **仅对实际承担带目标搜索的执行机调用校验**（不要对纯巡逻机调用）：
    ```bash
    uav_runtime/.venv/bin/python uav_runtime/run.py skills/target-detection/scripts/validate_targets.py \
      --uav-id <UAV-XXX> --query-json '<目标清单JSON>'

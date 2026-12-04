@@ -1,6 +1,6 @@
 # 普通任务规划 SOP（`--pipeline` 一页闭环）
 
-> 仅用于普通搜索（含无目标探索、两机分区共担）、边界巡逻、同机多步混合及可行性评估。含扫描/录像/拍照/观察/切换模式/条件分支/跨机先后/动态发现位置/纯飞行混合时，**不读本页，改读 [task-graphs.md](task-graphs.md)**。
+> 仅用于带明确目标的普通搜索（含两机分区共担）、无目标边界/区域巡逻、同机多步混合及可行性评估。含扫描/录像/拍照/观察/切换模式/条件分支/跨机先后/动态发现位置/纯飞行混合时，**不读本页，改读 [task-graphs.md](task-graphs.md)**。
 
 ## 4 步标准执行动作序列（SOP）
 
@@ -37,7 +37,7 @@
 ### 关键输入规则
 - **`fleet`（`prepare_candidates.py`）**：点名机写 `uav_ids`；未点名（任意机/派 N 架）**省略 `uav_ids`**，并传作业中心 `center_lon`/`center_lat`（及可选 `job_radius_m`、`uav_model`/`takeoff_mode`/`uav_series`/`sort_by`/`top_k`）做附近与属性预筛；有明确载荷要求传 `payload:["红外"]`（普通目视不传）；指定整趟航高时传 `flight_alt`。
 - **`regions`（`resolve_jobs.py`）**：
-  - 允许字段：`job_id, name, place, center_lon, center_lat, shape, radius, length, width, task_type, path_mode, partition_mode, entry_side, direction, laps, search_timeout, uav_id`（**`flight_alt` 不放此处，放 `fleet` 与 `costs` 顶层**）。用户给了形状与尺寸就完全以用户为准覆盖登记区；**只要用户明确指定了形状但缺对应尺寸参数（或为 null），无论是否与登记区形状相同，直接反问用户补全尺寸、不做规划**；圆形必填 `radius`；矩形填 `shape:"rectangle", length:<东西向米>, width:<南北向米>`；几何模式 `path_mode` 可选 `"coverage"`（平行往复覆盖）或 `"boundary"`（沿边界绕飞，支持 `laps` 圈数与 `direction:"cw"|"ccw"`）；多机分片模式 `partition_mode` 可选 `"auto"|"grid"|"perimeter"|"strip"|"sector"`（圆形按扇区划分覆盖时传 `"sector"`，小圆多机 `auto` 自动用扇区避免退化成直线；圆形和矩形边界共担均自动按外围周长/圆弧分段，贴边飞行不进入内部）；指定切入方位填 `entry_side:"south"|"north"|"east"|"west"`。
+  - 允许字段：`job_id, name, place, center_lon, center_lat, shape, radius, length, width, task_type, path_mode, partition_mode, entry_side, direction, laps, search_timeout, uav_id`（**`flight_alt` 不放此处，放 `fleet` 与 `costs` 顶层**）。用户给了形状与尺寸就完全以用户为准覆盖登记区；**只要用户明确指定了形状或以相对偏移定义了新作业中心、但缺对应形状/尺寸参数（或为 null），无论是否与登记区形状相同，严禁平移借用库尺寸，直接反问用户补全尺寸、不做规划**；圆形必填 `radius`；矩形填 `shape:"rectangle", length:<东西向米>, width:<南北向米>`；几何模式 `path_mode` 可选 `"coverage"`（平行往复覆盖）或 `"boundary"`（沿边界绕飞，支持 `laps` 圈数与 `direction:"cw"|"ccw"`）；多机分片模式 `partition_mode` 可选 `"auto"|"grid"|"perimeter"|"strip"|"sector"`（圆形按扇区划分覆盖时传 `"sector"`，小圆多机 `auto` 自动用扇区避免退化成直线；圆形和矩形边界共担均自动按外围周长/圆弧分段，贴边飞行不进入内部）；指定切入方位填 `entry_side:"south"|"north"|"east"|"west"`。
   - **【必看】按地名解析时**：凡 `jobs` 中任一项写了 `"place":"<地点名>"`，`regions.input` **必须同时传 `"places": <query_location 返回的 data 原数组>`**（全为经纬度作业时省略 `places`）。
 - **`costs`（`planning_routes.py`）**：同机“先…再…”设 `"ordered": true`；指定航高时传 `"flight_alt": <米>`；**结束动作与单/往返**：**未指定是否返航时省略 `return_to_home`（默认 `true`，按往返计算，结束后返航+`land`）**；仅当用户**明确要求盘旋/悬停/待命/不返航**时传 `"return_to_home": false`（只算单程，结束后自动原地 `hover`、不加返航与 `land`）。全局速度传 `speed`，**仅作业段慢速时传 `work_speed`（保持转场巡航速度）**；**不向 `costs` 传 `required_drones`/`allowed_assignments`**。
 - **`allocation`（`allocate.py`）**：
@@ -47,10 +47,8 @@
 ## 意图映射、默认值与能力拦截
 - **默认值与自动错高**：用户未指定航高时**省略 `flight_alt`**，由工具按 `min(50 m, max_altitude)` 自动计算（默认参考航高 `50 m`，须 `> 0.3 m` 且 ≤ 机型升限；**多机任务中 `build` 自动按 `+0.3 m` 阶梯错高如 `50.0/50.3/50.6 m` 防碰撞，属正常设计，勿拆产物排查**）；巡逻 `1` 圈；搜索时限 `1200 s`（20 分钟）；速度用逐机 `cruise_speed`（`max_speed` 仅上限）；**结束动作默认返航降落、按往返计算（省略 `return_to_home` 即默认 `true`）**，仅明确要求盘旋/悬停/待命/不返航时设 `return_to_home: false`。
 - **日常表达与路径归类**：
-  - “看看/扫一遍/查看某区域”且无上下文目标 → 无目标探索（`task_type:"search"`，不追问目标、不调 `validate_targets`）；
-  - “周围 N 米扫一遍 / 巡两圈” → 以基准中心为圆心、半径 `N` 米圆形（明确说距边界外扩时保留外扩语义）；
-  - **“巡逻 N 周”与“保持链路”**：“连续巡逻 N 周”视为沿边界绕飞 `N` 圈正常规划；“保持链路/全程保持通信链路”视为运行前提/语气词，不拦截；
-  - **区域覆盖 vs 边界搜索（正交组合）**：无目标区域覆盖巡逻（矩形或圆形，含弓字形/拉网式/地毯式等）用 `task_type:"patrol", path_mode:"coverage"`；带目标区域搜索用 `task_type:"search"`（区域内探索默认 `path_mode:"coverage"`；沿边界绕飞搜索用 `path_mode:"boundary", laps:<圈数>`）。
-- **超界能力与性能硬冲突直接拦截（禁止静默替代、禁止输出动作 JSON）**：
-  - 明确要求**螺旋式由外向内或由内向外收拢 / 自圆心向外逐圈 / 单机圆面逐圈覆盖**、**边巡边持续报进度**、**禁限飞区按批准航线绕行**、**遇障自动升高规避后再恢复贴边**、**多目标去重计数（如至少发现 N 辆）**、**显式限时搜索（如限时 N 分钟完成/超时强制返航）**、**跨趟周期/定时循环巡逻** → 直接按 [plan-delivery.md](plan-delivery.md) **模板 B** 拦截告知“任务无法下发（能力不足）”并反问用户是否调整，**绝不**用普通探索/巡逻偷换概念。
-  - **明确物理性能硬冲突或性能参数不达标**（指令内升限/抗风自相矛盾如“500m 升限微型机飞 2000m”“5m/s 抗风飞 13m/s 大风”、指定系列/机型全库升限不足如“微型机飞 800m”、显式侦察/搜索/巡逻航高超载荷探测上限如“1000m/2000m 超最高 780m”）、参数非法、缺尺寸、或同机多载荷交集为空 → 一律按 [plan-delivery.md](plan-delivery.md) **模板 B** 直接拦截反问，**不自改原值、不借库补数、不静默丢约束、严禁换机生成备选或输出动作 JSON**。
+  - “某地周围 N 米巡逻两圈” → 以该显式基准地中心为圆心、半径 `N` 米圆形（明确说距边界外扩时保留外扩语义）；
+  - **“巡逻 N 周”与“保持链路”**：“连续巡逻 N 周”视为沿边界绕飞 `N` 圈正常规划；“保持链路/全程保持通信链路”视为运行前提，不拦截；
+  - **巡逻 vs 搜索（严格区分）**：无特定目标的常规区域覆盖或绕边巡查用 `task_type:"patrol"`（`path_mode:"coverage"` 或 `"boundary"`）；凡涉及**搜索 / 搜寻 / 排查 / 查找 / 找**或“发现目标后…”的任务用 `task_type:"search"`，**必须已有明确、符合常识的搜索目标**（缺目标直接拦截，严禁放行“无目标探索”）。
+- **前置门禁硬拦截（遵循 `mission-planning/SKILL.md` 第零步 4 条公理）**：
+  - 凡超出已登记**封闭能力白名单**（含任何未登记载荷、物理执行作业、路径形态或控制逻辑）、**违背物理常识或存在性能硬冲突/载荷交集为空**、**缺显式作业地点或具体尺寸**（严禁默认起飞点或擅自挑地借库）、或**搜索任务缺少具体目标** → 一律按 [plan-delivery.md](plan-delivery.md) **模板 B** 直接拦截反问，**严禁**偷换概念、保留未支持文字步骤、借库补数、换机兜底或输出动作 JSON。
