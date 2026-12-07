@@ -361,7 +361,9 @@ def resolve_jobs(data):
         if not isinstance(name, str) or not name.strip():
             raise AtomicError('INVALID_ARGUMENT', 'name须为非空字符串')
         user_shaped = 'shape' in item and item.get('shape') is not None
-        shape = item.get('shape') if user_shaped else (row or {}).get('region_shape')
+        user_centered = 'center_lon' in item or 'center_lat' in item
+        user_area = user_shaped or user_centered
+        shape = item.get('shape') if user_area else (row or {}).get('region_shape')
         if shape not in ('rectangle', 'circle'):
             raise AtomicError('MISSING_PARAMETER' if not shape else 'INVALID_ARGUMENT',
                               '区域需要rectangle或circle及明确尺寸', job_id=jid)
@@ -372,8 +374,8 @@ def resolve_jobs(data):
             sizes['radius'] = number(item['radius'], 'radius', True)
         else:
             for field, registry in [('length', 'region_length_m'), ('width', 'region_width_m')]:
-                # Explicit user-specified shape must supply its own dimensions; never silently reuse registry size.
-                value = item.get(field) if user_shaped else (item[field] if field in item else (row or {}).get(registry))
+                # Explicit user-specified shape or shifted center must supply its own dimensions; never silently reuse registry size.
+                value = item.get(field) if user_area else (item[field] if field in item else (row or {}).get(registry))
                 if value is None:
                     raise AtomicError('MISSING_PARAMETER', '矩形区域缺少' + field, job_id=jid)
                 sizes[field] = number(value, field, True)

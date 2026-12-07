@@ -5,7 +5,7 @@ description: 【目标清单与感知】负责：带目标搜索的目标清单�
 
 # 目标清单与感知
 
-> 目标清单构造与校验仅用本页；**仅单项开启/更新/停止识别、查进度或中央下发前启动感知**再读 [online-perception.md](references/online-perception.md)。单项感知不生成飞行动作；纯巡逻（`patrol`）**不构造目标清单、不调本脚本**；而凡属**搜索任务（`search`）**或含“发现目标后…”条件逻辑，**必须有明确且符合常识的搜索目标**（缺目标或目标违背物理常识须在 `mission-planning` 第零步直接拦截，严禁按“无目标探索”放行）。
+> 目标清单构造与校验仅用本页；**仅单项开启/更新/停止识别、查进度或中央下发前启动感知**再读 [online-perception.md](references/online-perception.md)。纯巡逻（`patrol`）不构造目标清单、不调本脚本；搜索任务（`search`）必须有明确且符合常识的搜索目标（缺目标或目标违背常识在 `mission-planning` 第零步直接拦截）。
 
 ## 目标校验 SOP（3 步）
 

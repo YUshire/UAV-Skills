@@ -8,6 +8,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from uav_runtime.atomic.common import AtomicError, require, required, run
+from uav_runtime.delivery_draft import render_pipeline_draft
 import submit_queue_batch as batch_validator
 
 
@@ -195,6 +196,7 @@ def compute(request):
     output["_summary"]["participants"] = [p["report"] for p in participants]
     output["_summary"]["show_actions"] = SHOW_ACTIONS
     output["_summary"]["actions_format"] = "full" if SHOW_ACTIONS_MODE == "full" else "compact"
+    output["_summary"]["delivery_draft"] = render_pipeline_draft(output["_summary"])
     return output
 
 

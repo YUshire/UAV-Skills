@@ -90,6 +90,12 @@ def validate(request):
                 finite(params[coord_k], coord_k)
         if action == "set_mode" and (not isinstance(params.get("mode"), str) or not params["mode"].strip()):
             _invalid("切换模式需要mode", node_id=nid)
+        if action == "search" and "targets" in params:
+            tgts = params["targets"]
+            if not isinstance(tgts, list) or not tgts or any(
+                (isinstance(t, str) and not t.strip()) or (not isinstance(t, (str, dict))) for t in tgts
+            ):
+                raise AtomicError("MISSING_PARAMETER", "搜索节点 targets 不能为空，请明确具体搜索目标", node_id=nid)
         if action in GEOMETRY_ACTIONS:
             job = require(required(node, "job"), "job", dict)
             if any(key in job for key in ("job_id", "uav_id", "task_type")):

@@ -155,6 +155,50 @@ class StdoutOverflowTests(unittest.TestCase):
         finally:
             af.unlink(missing_ok=True)
 
+    def test_delivery_draft_updates_hint_when_actions_offloaded(self):
+        from pathlib import Path
+        from uav_runtime.atomic.common import compact_stdout_payload
+        from uav_runtime.delivery_draft import FILE_ACTIONS_HINT, INLINE_ACTIONS_HINT, render_pipeline_draft
+
+        big_actions = [{"cmd": "patrol_move", "step_id": i, "params": {"waypoints": {"count": 100}}} for i in range(1, 32)]
+        summary = {
+            "budget_scope": "水平转场和覆盖/巡逻长度估计",
+            "show_actions": True,
+            "jobs": [{"job_id": "J1", "task_type": "search"}],
+            "participants": [
+                {"uav_id": f"UAV-00{i}", "jobs": ["J1"], "flight_alt": 50.0, "speed": 10.0,
+                 "estimated_range_m": 120.0, "estimated_battery_after": 80.0, "actions": deepcopy(big_actions)}
+                for i in range(1, 6)
+            ],
+        }
+        summary["delivery_draft"] = render_pipeline_draft(summary)
+        self.assertIn(INLINE_ACTIONS_HINT, summary["delivery_draft"])
+        self.assertIn("目标配置已检查，实际识别能力尚未验证", summary["delivery_draft"])
+
+        out = compact_stdout_payload({"status": "OK", "summary": summary}, max_chars=9600)
+        af = Path(out["summary"]["actions_file"])
+        try:
+            self.assertIn(FILE_ACTIONS_HINT, out["summary"]["delivery_draft"])
+            self.assertNotIn(INLINE_ACTIONS_HINT, out["summary"]["delivery_draft"])
+        finally:
+            af.unlink(missing_ok=True)
+
+
+class SearchTargetValidationTests(unittest.TestCase):
+    def test_explicit_empty_targets_on_search_node_rejected(self):
+        from uav_runtime.atomic.common import AtomicError
+        from uav_runtime.task_graph import validate
+
+        with self.assertRaises(AtomicError) as ctx:
+            validate({
+                "nodes": [{
+                    "id": "S1", "action": "search",
+                    "job": {"center_lon": 120.0, "center_lat": 24.0, "shape": "circle", "radius": 30},
+                    "params": {"targets": []},
+                }],
+            })
+        self.assertEqual(ctx.exception.code, "MISSING_PARAMETER")
+
 
 if __name__ == "__main__":
     unittest.main()

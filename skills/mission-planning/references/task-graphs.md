@@ -17,9 +17,9 @@
 3. **目标校验（仅带检测目标时）**：
    - 读 `target-detection/SKILL.md`，用 `summary.task_keys`（或对应分支 `summary.scenarios[*].task_key`）作 `search_id`，仅对带检测目标的搜索执行机调 `validate_targets.py`。
    - **扫描对象（战壕/道路）放在 `scan` 节点，绝不塞进 `targets`。**
-4. **按 `summary` 交付（无需拆产物）**：
-   - `summary` 已包含 `planning_status`、`show_actions`、`task_keys`、`budget_scope`、`reply` 以及去重后的 `scenarios`（含各分支 `task_key`、`assignments`、`reserved_airborne_time_s`、`takeoff_to_jobs_m`、`violations`、`pending`）。
-   - 按 [plan-delivery.md](plan-delivery.md) 用日常中文逐项说明执行机、区域/对象、先后/并行、触发条件、时长（缺则标待补）、结束动作、全部 `violations`/`pending` 告警及未下发/未验证边界；**但凡生成了规划（非 `INFEASIBLE`/`BLOCKED`），`summary.scenarios[*].assignments[*].actions` 已按机组装好动作 JSON，回复中必须用合法 ` ```json ` 代码块逐机完整展示，严禁遗漏**；保留原图请求文件作为意图记录。
+4. **按 `summary.delivery_draft` 交付（无需拆产物）**：
+   - `summary` 已包含 `planning_status`、`delivery_draft`、`show_actions`、`task_keys`、`budget_scope`、`reply` 及去重后的 `scenarios`（含各分支 `assignments`、`violations`、`pending`）。
+   - 直接基于 `summary.delivery_draft` 按 [plan-delivery.md](plan-delivery.md) 用日常中文回复，逐分支完整展示 `actions` 代码块（大输出时按 `summary.actions_file` 读取 1 次），保留原图请求文件作为意图记录。
 
 ## 输入 Schema 速查（一次写对，禁止试错）
 
@@ -40,14 +40,14 @@
 | `uav_id` | 仅单架指定机时填。**多机共担或自动选机时省略节点层 `uav_id`**，改在顶层 `constraints` 写 `allowed_assignments` 与全局整数 `required_drones` |
 | `actor_mode` | 可选 `"discoverer"`：多机共担搜索后置的 `report`/`track`/`hover`/`observe` 节点，表示由最先发现目标的那一架在运行期执行 |
 | `job` | **仅 `search`/`patrol` 必填**（`place` 或 `center_lon/center_lat` + `shape` + 尺寸 + 可选 `path_mode:"coverage"|"boundary"`、`partition_mode:"auto"|"grid"|"perimeter"|"strip"|"sector"`、`entry_side:"south"|"north"|"east"|"west"`、`direction:"cw"|"ccw"`、`laps`、`search_timeout`、`name`；沿边界搜索/绕飞 N 圈搜目标设 `action:"search", path_mode:"boundary", laps:N`；发现后动态区域用 `"center_from":{"from_step":"S1","field":"target_position"}` 且须受 `found` 约束）。**严禁在 `job` 内写 `job_id`/`uav_id`/`task_type`** |
-| `params` | **仅允许**：`duration_s`（正秒数）、`stop_condition`（如 `"target_out_of_region"`，用于“目标越界/移出区域则停止跟踪”）、`mode`、`target`、`targets`、`description`、`until_step`、`lon`/`lat`（或 `longitude`/`latitude`，供 `transit` 传精确坐标）。`transit`/`report`/`scan`/`track`/`observe` **不写 `job`**；`track` 的 `params.target` 填目标名称字符串（如 `"发现目标"`），**严禁**写 `{"from_step":...,"field":"target"}`（动态引用唯一合法格式为 `{"from_step":"S1","field":"target_position"}` 且仅限 `found` 分支）。**【反擅自主张红线】`description` 仅用于说明已登记闭集动作的参数细节，严禁把系统不支持的载荷/物理作业/交互动作塞入 `description` 冒充“能力步骤保留”！** |
+| `params` | **仅允许**：`duration_s`（正秒数）、`stop_condition`（如 `"target_out_of_region"`，用于“目标越界/移出区域则停止跟踪”）、`mode`、`target`、`targets`、`description`、`until_step`、`lon`/`lat`（或 `longitude`/`latitude`，供 `transit` 传精确坐标）。`transit`/`report`/`scan`/`track`/`observe` **不写 `job`**；`track` 的 `params.target` 填目标名称字符串（如 `"发现目标"`），**严禁**写 `{"from_step":...,"field":"target"}`（动态引用唯一合法格式为 `{"from_step":"S1","field":"target_position"}` 且仅限 `found` 分支）。`description` 只用于补充已有动作的参数说明，**不得**把系统不支持的硬件/动作塞进 `description` 保留。 |
 | `join` | 默认 `all`（全部前置满足）；`any`（任一满足）。未指定结束动作时省略显式 `return`/`land`；**若写了显式 `return` 节点请省略顶层 `return_to_home`（工具自动去重，不重复计算返航）**；仅待命收尾加 `hover`；汇合互斥分支须设 `join:"any"` |
 
 - **依赖边与“完成前项”语义**：`{"from":"S1","to":"T1","on":"completed|found|not_found|timeout"}`（省略 `on` 默认 `completed`；后三者仅来自 `search` 且互斥；仅含 `on:"found"` 出边时，规划器自动将未发现与超时合并为 1 支 `not_found`，无需为超时做多余推理）。连续多目标搜索中，“完成前项后再执行后项”用 `on:"completed"`（无论发现目标并报告还是扫完规定圈数/超时，均视为前项完成并转入后项，绝不无限循环）；仅明确要求“发现才继续”时用 `on:"found"`。`T1(track, stop_condition:"target_out_of_region")` 后无需额外添加无指定机号的 `return` 节点（默认 `return_to_home: true` 已自动涵盖返航）。无界循环（“直到找到”）须先说明需有限终止条件或展开为有界节点。
 - **模糊/动态语义默认建模约定（禁止发散与反复改图）**：
   - **未点名机号**：用户仅说“找架续航较好/空闲的无人机”而未指定机号时，**省略顶层 `uav_ids` 与节点 `uav_id`**，让规划器自动在全部可达机中择优（避免手选单机漏掉默认航高即可行的更近机）；
   - **载荷保真**：用户未明确指定载荷（如仅说“扫描战壕”未提激光雷达）时，严禁擅自加 `payload` 过滤；
-  - **前置四项公理守门（与 `mission-planning/SKILL.md` 第零步完全一致）**：凡任务含**封闭能力白名单之外的载荷/物理作业/交互/路径/控制要求**、**违背物理常识或性能硬冲突**、**缺失显式地点或明确尺寸**（严禁默认起飞点、严禁擅自挑地借库），或 **`search` 节点缺少具体搜索目标**，须在第零步直接按模板 B 拦截反问，**禁止建图、禁止写进 `description` 保留、禁止换机兜底**（单机顺序多步与多机共担耦合任务任一步受阻则整条拦截；仅完全独立的异机任务组按组隔离）。用户指定了区域形状并给出尺寸时完全以用户为准覆盖登记区；“某地周围 N 米内”以该显式基准地中心为圆心、半径 `N` 米圆形；“保持链路”作运行前提不拦截；工具会自动从 `photo`/`scan(激光)`/`set_mode` 推导隐含载荷并与顶层 `payload` 取**交集**，若无可达交集机按实阻断/反问，禁止静默派单载荷机替代；
+  - **前置拦截与载荷交集**：能力/性能不匹配、违背物理常识、缺地点/尺寸，或 `search` 节点缺少具体搜索目标（工具也会拒绝显式空 `targets: []`）均在 `mission-planning/SKILL.md` 第零步直接拦截，不建图、不写进 `description` 保留。用户给定形状与尺寸时覆盖登记区；“某地周围 N 米内”以该显式基准地中心为圆心、半径 `N` 米圆形；工具自动从 `photo`/`scan(激光)`/`set_mode` 推导隐含载荷并与顶层 `payload` 取交集，交集为空时直接阻断反问，不派单载荷机替代；
   - “多目标分头找”直接按给定区域与机组各建 1 个 `search` 节点（未把目标逐一绑死到特定区域时，各搜索节点均挂全部待找目标列表）；
   - “确认找到后由能接手的那架跟着，其余继续搜”直接建省略 `uav_id` 的 `track` 节点并用 `on:"found"` 连接即可，未明确的跟踪执行机/时长交由工具自动标 `pending`（`NEEDS_EXECUTOR`/`NEEDS_DURATION`/`RUNTIME_TRAJECTORY`），**禁止**脑补续搜节点（如 `S1b/S2b`）或在思考中反复推翻建模方案。
 

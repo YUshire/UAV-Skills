@@ -6,7 +6,8 @@
 
 | 触发错误 / 信号 | 唯一补查动作（最多 1 次） | 必须交付内容（日常中文） |
 |---|---|---|
-| **`NO_CANDIDATE`** / **`ALTITUDE_INFEASIBLE`**（明确系列升限不足、航高超载荷探测/识别上限或载荷交集为空） | **立即停止规划，禁止去掉 `uav_series`/`payload` 或降高换机重跑备选**；直接按 `plan-delivery.md` 模板 B 拦截反问 | 报出明确瓶颈（如系列记录最高升限 `max_recorded_altitude` 或载荷最高有效探测识别距离 `max_sensor_range`），说明未生成动作序列、禁止擅自换机/降高替代 |
+| **`NO_CANDIDATE`** / **`NO_MATCHING_UAV`** / **`ALTITUDE_INFEASIBLE`**（明确系列升限不足、风速超耐受、航高超载荷探测/识别上限或载荷交集为空） | **立即停止规划，禁止去掉 `uav_series`/`payload`/`env` 或降高换机重跑备选**；直接按工具返回的 `delivery_draft` 或模板 B 拦截反问 | 报出明确瓶颈（如系列最高升限、风速上限、载荷探测上限或双载荷交集为空），说明未生成动作序列、不擅自换机或降高替代 |
+| **`NEEDS_CLARIFICATION`**（未知/多义地名、缺地点、缺尺寸、搜索缺目标） | 无需重试，直接基于 `delivery_draft` 一次性问清最少缺项 | 仅针对工具指出的缺项反问用户补齐，不默认起飞点或借库补数 |
 | **`CANDIDATE_EXCLUDED`** / **`COORDINATE_RANGE_EXCEEDED`** / 合法任务下点名机不可用（含 `retained_count > 0`） | ① 先看返回中的 `available_candidates` / `retained_uav_ids`（仅限原任务物理性能可满足且未触及升限/抗风/载荷硬冲突时）；② 若为空或需周边替代机，**去掉 `uav_ids`、带作业中心调 1 次 `prepare_candidates.py`** 查周边合格替代机；③ 其余独立子任务正常继续规划 | 1. 准确区分绑定限制（**转换保护上限** `max_distance_m` 不是物理航程；`FLIGHT_RADIUS` 超半径提高速度无解；`max_recorded_altitude` 升限不足）；2. 仅在任务本身物理合法时给出有据可查的替代机备选并标明**待用户接受**；3. 禁止凭单机或被排除列表断言“全机队无解” |
 | **`NO_FEASIBLE_ALLOCATION`**（含 `SHARED_JOB_TIME_BUDGET`）或成本返回 `alternatives` / `altitude_alternatives` | ① **若为 `SHARED_JOB_TIME_BUDGET` 且原指令未强制要求多机同时刻重叠抵达（如分段/分头/包干/交替/接力），直接改设 `"collaboration_mode": "relay"` 重算 1 次即可通过**；② **多组独立任务仅部分组失败时，必须剥离失败组、对其余独立组跑完完整 `--pipeline` 并交付**（绝不因一组失败放弃其余可独立完成的组）；③ 其余失败组按 `alternatives.items` 建议速度（核对 `max_speed`）或按 `altitude_alternatives.items` 建议航高（不超过机型 `max_altitude`，常规默认 `min(50 m, max_altitude)`）**最多试算 1 次条件备选**（绝不删原 `required_drones` 或手拆共担作业伪装完成） | 1. 失败组的精确瓶颈（含 `diagnosis` 到达/等待/超限秒数）；2. 有证据的提速/提航高/单机调整建议（标明**待用户接受**，提航高须提示分辨率影响）；3. 其余独立子任务的完整可执行方案 |
 | **`TIME_RESERVATION`** / **`DEADLINE_RESERVATION`**（任务图 `pending`） | 无需重跑（或按需试算 1 次缩短 `search_timeout`） | **必须如实告知**按默认搜索时限/起降/返航预留的时间超出续航预算（报出具体秒数或分钟），说明不代表物理无解，并提示可缩短搜索时限 |

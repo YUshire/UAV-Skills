@@ -1,5 +1,13 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-07 统一声明式任务编译器（v1.5）、四类确定性门控与统一交付草稿更新
+
+在保留 7 个 Skill 及单项脚本入口的基础上，新增统一声明式任务编译入口 `skills/mission-planning/scripts/plan_mission.py`，通过 `capability_registry.py` → `ir_resolver.py` → `mission_compiler.py` → `draft_renderer.py` 四段管线将完整规划任务收敛为 1 步编译求解，并引入零依赖繁简/同音地名匹配 `place_phonetics.py`；同步为既有流水线与任务图补齐 `delivery_draft.py` 统一交付草稿及外置 `actions_file` 自动同步。
+
+在代码层统一落位能力超界、地点/偏移缺尺寸、搜索缺具体目标与违背物理常识四类前置拦截（含多组独立隔离与单组超预算硬阻断），精简 `AGENTS.md` 与 `mission-planning` 等技能文档并新增 `advanced-graph.md` 按需参考页。
+
+编号“改动／原因／影响”、改动清单与 99 项单测验证见 [本次同步说明](reviews/20261207-v15-mission-compiler-and-gating.md)。
+
 ## 2026-12-02 2–5机分工协作扩展、295题全量轨迹诊断修复与规则对齐更新
 
 将多机共担能力从双机扩展至 **1..5 机（可扩展至 64）**，新增 `collaboration_mode`（`parallel`/`relay`）、边界外框等弧长分段切片（`boundary_segments`）、真圆条带/扇区分片（`circle_strip_segments`/`circle_sector_segments`）及候选机属性过滤与极值排序；同步完成 295 题全量批测轨迹的深度审计修复。
