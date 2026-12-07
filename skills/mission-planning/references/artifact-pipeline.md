@@ -15,9 +15,9 @@
 3. **目标校验与交付落盘（1 轮并行）**：
    - 带搜索目标时，读 `target-detection/SKILL.md` 并**仅对实际承担带目标搜索的执行机**调用 `validate_targets.py`（`search_id` 用 `summary.task_key`）。
    - **仅当 `assemble_plan` 校验通过（`artifact_created=true`）**且非单纯可行性咨询时，按 [plan-delivery.md](plan-delivery.md) 将交付请求 JSON 写入 `artifacts/requests/delivery_<task_key>.json`；若 `assemble_plan` 整体失败，禁止写完整交付请求 JSON，严禁修改上游 `build` 产物跑子集。
-4. **按模板交付**：
-   - 直接使用 `summary`（已含 `task_key`、`jobs`、`participants`、`speed`、`takeoff_to_jobs_m`、`show_actions`、`budget_scope`、`max_distance_m`），按 [plan-delivery.md](plan-delivery.md) 输出日常中文回复；当前 `PLANNING_ONLY` 模式**不读** `online-submission.md`、**不调** `mission_client.py`（仅 `ONLINE_EXEC` 模式再进入中央下发）。
-   - **必展动作序列**：只要 `assemble_plan` 校验通过并产出可下发动作序列（`summary.participants[*].actions` 存在且 `summary.show_actions` 不为 `false`），最终回复**必须**用合法 ` ```json ` 代码块逐机完整展示动作序列，严禁遗漏或仅用文字概括。
+4. **按 `delivery_draft` 交付**：
+   - 直接基于 `summary.delivery_draft` 与 `summary`（已含 `task_key`、`jobs`、`participants`、`speed`、`takeoff_to_jobs_m`、`show_actions`、`budget_scope`、`max_distance_m`）按 [plan-delivery.md](plan-delivery.md) 输出日常中文回复；当前 `PLANNING_ONLY` 模式不读 `online-submission.md`、不调 `mission_client.py`。
+   - 只要 `assemble_plan` 校验通过且 `summary.show_actions` 不为 `false`，必须在 `### 动作序列` 下用合法 ` ```json ` 代码块逐机完整输出动作数组（大输出时按 `summary.actions_file` 读取 1 次）。
 
 ## `--pipeline` 完整模板（标准 6 步合法 JSON）
 
@@ -44,11 +44,9 @@
   - 2~5 机共担/分段/分区协同同一作业（“分片包干”“分头巡查”“按扇区划分”“分段巡逻”“交替/接力绕飞”）：写成 **1 个作业**，在 `allocation.input` 增加 `"extra_constraints":{"required_drones":N,"collaboration_mode":"relay"}`（`N` 为 2~5，点名机时加 `"allowed_assignments":{"J1":["UAV-A","UAV-B",...]}`；**仅明确要求同时/同步抵达重叠作业时才省略或设 `"parallel"`**，不要求同时刻到达的分段/分头/包干/交替/接力统一用 `"relay"` 避免近机空等超预算），不手拆作业，分段/分片由 `build` 按 `1/N` 自动完成；
   - 无额外约束时省略 `extra_constraints`；多区共用同一批候选机但各区限定不同机号时，在 `extra_constraints.allowed_assignments` 逐作业列出各自允许机号。
 
-## 意图映射、默认值与能力拦截
-- **默认值与自动错高**：用户未指定航高时**省略 `flight_alt`**，由工具按 `min(50 m, max_altitude)` 自动计算（默认参考航高 `50 m`，须 `> 0.3 m` 且 ≤ 机型升限；**多机任务中 `build` 自动按 `+0.3 m` 阶梯错高如 `50.0/50.3/50.6 m` 防碰撞，属正常设计，勿拆产物排查**）；巡逻 `1` 圈；搜索时限 `1200 s`（20 分钟）；速度用逐机 `cruise_speed`（`max_speed` 仅上限）；**结束动作默认返航降落、按往返计算（省略 `return_to_home` 即默认 `true`）**，仅明确要求盘旋/悬停/待命/不返航时设 `return_to_home: false`。
-- **日常表达与路径归类**：
-  - “某地周围 N 米巡逻两圈” → 以该显式基准地中心为圆心、半径 `N` 米圆形（明确说距边界外扩时保留外扩语义）；
-  - **“巡逻 N 周”与“保持链路”**：“连续巡逻 N 周”视为沿边界绕飞 `N` 圈正常规划；“保持链路/全程保持通信链路”视为运行前提，不拦截；
-  - **巡逻 vs 搜索（严格区分）**：无特定目标的常规区域覆盖或绕边巡查用 `task_type:"patrol"`（`path_mode:"coverage"` 或 `"boundary"`）；凡涉及**搜索 / 搜寻 / 排查 / 查找 / 找**或“发现目标后…”的任务用 `task_type:"search"`，**必须已有明确、符合常识的搜索目标**（缺目标直接拦截，严禁放行“无目标探索”）。
-- **前置门禁硬拦截（遵循 `mission-planning/SKILL.md` 第零步 4 条公理）**：
-  - 凡超出已登记**封闭能力白名单**（含任何未登记载荷、物理执行作业、路径形态或控制逻辑）、**违背物理常识或存在性能硬冲突/载荷交集为空**、**缺显式作业地点或具体尺寸**（严禁默认起飞点或擅自挑地借库）、或**搜索任务缺少具体目标** → 一律按 [plan-delivery.md](plan-delivery.md) **模板 B** 直接拦截反问，**严禁**偷换概念、保留未支持文字步骤、借库补数、换机兜底或输出动作 JSON。
+## 默认值与路径归类
+- **默认值与错高**：未指定航高时省略 `flight_alt`，由工具按 `min(50 m, max_altitude)` 自动计算（多机自动 `+0.3 m` 错高防碰撞属正常设计）；巡逻默认 `1` 圈；搜索时限 `1200 s`；速度用逐机 `cruise_speed`；结束动作默认返航降落（省略 `return_to_home`），仅明确要求盘旋/悬停/待命/不返航时设 `return_to_home: false`。
+- **路径与任务归类**：
+  - “某地周围 N 米巡逻两圈” → 以该显式基准地中心为圆心、半径 `N` 米圆形（明确说距边界外扩时保留外扩语义）；“连续巡逻 N 周”指绕飞 `N` 圈；“保持通信链路”作运行前提不拦截。
+  - 无特定目标的常规区域覆盖或绕边巡查用 `task_type:"patrol"`（`path_mode:"coverage"` 或 `"boundary"`）；搜索/排查/查找任务用 `task_type:"search"`，**必须具备明确且合理的搜索目标**。
+- **前置拦截**：能力/性能不匹配、缺地点或尺寸、搜索缺目标、违背物理常识等情况均按 `mission-planning/SKILL.md` 第零步直接拦截，不进入 `--pipeline`。

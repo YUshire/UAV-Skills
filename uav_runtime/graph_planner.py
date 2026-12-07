@@ -16,6 +16,7 @@ import threading
 
 from .atomic.common import AtomicError, finite, require
 from .budget_math import DEFAULT_REF_ALT_M
+from .delivery_draft import render_batch_graph_draft, render_graph_draft
 from .atomic.query import compute as query
 from .atomic.allocation import compute as allocate
 from .direct_path import direct_route
@@ -1279,6 +1280,18 @@ def _compute_batch(request):
                else "PARTIAL" if failed_count > 0
                else "CONDITIONAL" if any(g.get("planning_status") == "CONDITIONAL" for g in summary_groups)
                else "PLANNED")
+    batch_summary = {
+        "planning_status": overall,
+        "submitted": False,
+        "validated_for_execution": False,
+        "group_count": len(group_entries),
+        "planned_count": planned_count,
+        "failed_count": failed_count,
+        "duplicate_uavs": duplicate_uavs,
+        "budget_scope": "水平转场和覆盖/巡逻长度估计；时间按搜索时限、起降、已知等待及返航预留，未认证完整能耗与现场障碍",
+        "groups": summary_groups,
+    }
+    batch_summary["delivery_draft"] = render_batch_graph_draft(batch_summary)
     return {
         "status": "OK",
         "kind": "task_graph_batch_plan",
@@ -1290,17 +1303,7 @@ def _compute_batch(request):
         "failed_count": failed_count,
         "duplicate_uavs": duplicate_uavs,
         "groups": group_entries,
-        "_summary": {
-            "planning_status": overall,
-            "submitted": False,
-            "validated_for_execution": False,
-            "group_count": len(group_entries),
-            "planned_count": planned_count,
-            "failed_count": failed_count,
-            "duplicate_uavs": duplicate_uavs,
-            "budget_scope": "水平转场和覆盖/巡逻长度估计；时间按搜索时限、起降、已知等待及返航预留，未认证完整能耗与现场障碍",
-            "groups": summary_groups,
-        },
+        "_summary": batch_summary,
     }
 
 
@@ -1517,6 +1520,8 @@ def compute(request, _places_cache=None):
         budget_scope="水平转场和覆盖/巡逻长度估计；时间按搜索时限、起降、已知等待及返航预留，未认证完整能耗与现场障碍",
         scenarios=scenarios_summary,
     )
+    has_search = any(n.get("action") == "search" for n in graph["nodes"])
+    result["_summary"]["delivery_draft"] = render_graph_draft(result["_summary"], has_search=has_search)
     if scenarios_summary and len(json.dumps(result["_summary"], ensure_ascii=False, separators=(",", ":"))) > 8800:
         result["_summary"]["reply"] = "详见 scenarios 字段（完整文本已省略以避免工具输出超 10,000 字符截断）"
     return result

@@ -196,6 +196,9 @@ def compact_stdout_payload(payload, max_chars=9600):
     publish_artifact(actions_path, json.dumps(extracted, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
     comp_sum["actions_file"] = str(actions_path.resolve())
     comp_sum["actions_note"] = "动作序列已精简落盘至 actions_file，直接 read_file 读取 1 次即可，禁止拆读原始大产物或写 python -c"
+    if isinstance(comp_sum.get("delivery_draft"), str):
+        from uav_runtime.delivery_draft import FILE_ACTIONS_HINT, INLINE_ACTIONS_HINT
+        comp_sum["delivery_draft"] = comp_sum["delivery_draft"].replace(INLINE_ACTIONS_HINT, FILE_ACTIONS_HINT)
     return compacted
 
 
