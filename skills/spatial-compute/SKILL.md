@@ -1,6 +1,6 @@
 ---
 name: spatial-compute
-description: 【空间换算】负责：相对方位距离偏移（calc_offset）、单项区域整理（resolve_jobs）与 FUEL 搜索框计算（build_fuel_box）。不负责：查库、航迹与完整规划（普通完整任务的无偏移作业已在 artifact-pipeline 内给出 Schema，无需另读本技能）。
+description: 【空间换算】负责：相对方位距离偏移（calc_offset）、区域整理（resolve_jobs）与 FUEL 搜索框计算（build_fuel_box），可与 data-query / trajectory-generation 等自由组合完成非规划类空间分析。不负责：查库、航迹与完整飞行任务规划（完整任务已由 mission-planning 的 plan_mission.py 内部集成，无需另读本技能）。
 ---
 
 # 空间计算（唯一空间换算权威源）
