@@ -1,11 +1,11 @@
 ---
 name: mission-planning
-description: 总控任务规划与可行性评估入口：通过声明式编译器 plan_mission.py 一步整合其余 6 个 Skill（查库、偏移、航迹、分配、目标校验、飞控校验）并生成标准交付草稿。不管：单项查库、单项坐标换算、单项航迹预览、单项动作校验、单项感知或纯数值分配咨询。
+description: 总控任务规划与可行性评估入口：通过声明式编译器 plan_mission.py 一步整合其余 6 个 Skill（查库、偏移、航迹、分配、目标校验、飞控校验）并生成标准交付草稿。不管：非规划类的查库、坐标换算、只读航迹预览、动作校验、独立感知、纯数值分配咨询及它们的多步自由组合。
 ---
 
 # 统一任务规划（`skills/mission-planning/scripts/plan_mission.py`）
 
-> 本 Skill 内部直接编排其余 6 个基础 Skill 的计算与校验能力。凡完整飞行/巡逻/搜索任务或可行性评估，**只需 1 步调用 `plan_mission.py`**，**禁止**再分别读取 `data-query`、`spatial-compute`、`target-detection`、`plan-delivery.md` 或手动拆分多次脚本调用。
+> 本 Skill 内部直接编排其余 6 个基础 Skill 的计算与校验能力。凡完整飞行/巡逻/搜索任务或可行性评估，**只需 1 步调用 `plan_mission.py`**，**禁止**为常规规划再分别读取 `data-query`、`spatial-compute`、`target-detection`、`plan-delivery.md` 或手动拆分脚本（仅当用户额外明确要求规划摘要之外的独立查库/对比/换算输出时，才按需补调对应原子 Skill）。
 
 ## 系统能力底座与 4 类前置拦截
 - **机载载荷（仅 3 类）**：`高清相机`、`红外相机`、`激光雷达`（纯空中感知平台，无投放/吊运/抓取/搬运/载人/喷洒/布线/挂物/喊话广播/通信中继/干扰/打击/气体或磁探等装置）。

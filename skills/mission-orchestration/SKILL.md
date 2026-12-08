@@ -1,6 +1,6 @@
 ---
 name: mission-orchestration
-description: 【纯数值分配咨询】负责：用户直接给定数值预算与成本矩阵时的独立分配求解（allocate）。不负责：常规完整任务规划（已由 mission-planning 的 --pipeline 与 extra_constraints 封装，勿单独读取）。
+description: 【纯数值分配咨询】负责：独立多机/多区分配求解（allocate），支持用户直给或结合 data-query / trajectory-generation 产出的预算与成本矩阵做方案测算。不负责：常规完整飞行任务规划（已由 mission-planning 的 plan_mission.py 内部封装，无需单独读取）。
 ---
 
 # 纯数值任务分配（`allocate.py`）

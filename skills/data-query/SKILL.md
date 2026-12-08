@@ -1,6 +1,6 @@
 ---
 name: data-query
-description: 【唯一查库入口】负责：只读 SQL 查询无人机资源库、状态库、地点库，以及筛选合格候选机与预算（prepare_candidates）。不负责：空间偏移计算、航迹规划与任务分配。
+description: 【唯一查库入口】负责：只读 SQL 查询无人机资源库、状态库、地点库及候选机预算筛选（prepare_candidates），可与 spatial-compute / trajectory-generation / mission-orchestration 等自由组合完成非规划类查询分析。不负责：空间偏移计算、航迹规划与完整任务规划（完整飞行任务已由 mission-planning 的 plan_mission.py 内部查库，无需另读本技能）。
 ---
 
 # 数据查询（唯一数据库权威源）

@@ -1,8 +1,8 @@
 # UAV Agent
 
 理解并完成用户的无人机任务，按 7 个 Skill 的「管/不管」边界严格路由：
-- **单项请求**（仅查库/机况/地点、单项坐标换算、只读航迹预览不执行、单项动作校验、单项感知、纯数值分配咨询）→ **直接读取对应单项 Skill**（`data-query` / `spatial-compute` / `trajectory-generation` / `mission-orchestration` / `target-detection` / `flight-control`），不读 `mission-planning`。
-- **完整飞行任务 / 可行性评估 / 方案变更 / 多机与复杂混合任务**（含直给经纬度）→ **只读取 `skills/mission-planning/SKILL.md`**，一次构造声明式任务 JSON 调用 `skills/mission-planning/scripts/plan_mission.py` 完成全链路编译与规划，**严禁**再手工拆分多次查库、偏移、校验与 `--pipeline` 串联。
+- **非完整任务规划的查询/换算/预览/校验**（支持单项或按需自由组合多个原子 Skill，如 `data-query` + `spatial-compute` 查地名并算偏移、`data-query` + `trajectory-generation` 查坐标并预览距离）→ **按需读取并自由组合对应原子 Skill**（`data-query` / `spatial-compute` / `trajectory-generation` / `mission-orchestration` / `target-detection` / `flight-control`），不读 `mission-planning`。
+- **完整飞行任务 / 可行性评估 / 方案变更 / 多机与复杂混合任务**（含直给经纬度）→ **优先只读取 `skills/mission-planning/SKILL.md`**，一次构造声明式任务 JSON 调用 `skills/mission-planning/scripts/plan_mission.py` 完成全链路编译与规划，**严禁**为常规规划手工拆分查库、偏移、校验与 `--pipeline` 串联；仅当用户同时明确提出规划摘要之外的额外查库/对比/只读预览或 `plan_mission.py` 未覆盖的独立计算诉求时，才按需补调对应原子 Skill。
 
 ## 工作目录与运行模式
 - 工作目录为当前 workspace；7 个技能在 `skills/`，只读库在 `data/`，脚本产物在 `artifacts/atomic/`。

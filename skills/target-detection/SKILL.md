@@ -1,11 +1,11 @@
 ---
 name: target-detection
-description: 【目标清单与感知】负责：带目标搜索的目标清单构造与格式校验（validate_targets），以及单项感知启停/进度查询/发现通知。不负责：纯巡逻、或扫描对象（战壕/道路归 task-graphs）。
+description: 【目标清单与感知】负责：独立的目标清单构造与格式校验（validate_targets），以及在线感知启停/进度查询/发现通知，可与其他原子 Skill 按需组合。不负责：纯巡逻、扫描对象（战壕/道路），或常规完整搜索任务中的内置目标校验（已由 mission-planning 的 plan_mission.py 自动完成）。
 ---
 
 # 目标清单与感知
 
-> 目标清单构造与校验仅用本页；**仅单项开启/更新/停止识别、查进度或中央下发前启动感知**再读 [online-perception.md](references/online-perception.md)。纯巡逻（`patrol`）不构造目标清单、不调本脚本；搜索任务（`search`）必须有明确且符合常识的搜索目标（缺目标或目标违背常识在 `mission-planning` 第零步直接拦截）。
+> 目标清单构造与校验仅用本页；**仅单项开启/更新/停止识别、查进度或中央下发前启动感知**再读 [online-perception.md](references/online-perception.md)。纯巡逻（`patrol`）不构造目标清单、不调本脚本；搜索任务（`search`）必须有明确且符合常识的搜索目标（缺目标或目标违背常识在 `mission-planning` 前置门控直接拦截）。
 
 ## 目标校验 SOP（3 步）
 
