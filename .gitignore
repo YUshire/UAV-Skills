@@ -6,11 +6,13 @@ __pycache__/
 .nanobot/
 nanobot-workspace.fragment.json
 
-docs/
+docs/*
+!docs/score_prompt.md
 nanobot-source/.venv/
 nanobot-source/.pytest_cache/
 runtime-config/local.json
 chat_with_bot/*.jsonl
+chat_with_bot/转换/data/
 chat_with_bot/generation-check-*/
 
 /memory/
