@@ -606,6 +606,47 @@ class TestV2MissionCompiler(unittest.TestCase):
             self.assertEqual(r_ok["status"], "OK", limit)
             self.assertTrue(r_ok["validated"], limit)
 
+        # 4) Dynamic limit override via UAV_MAX_SEARCH_TIMEOUT_S allows 1500s and blocks 2000s
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"UAV_MAX_SEARCH_TIMEOUT_S": "1800"}):
+            r_dyn_ok = self._track(compile_and_plan({
+                "mode": "feasibility_only",
+                "groups": [{
+                    "group_id": "G1",
+                    "uav_filter": {"uav_ids": ["UAV-125"]},
+                    "tasks": [{
+                        "action": "search",
+                        "center_lon": 120.300813,
+                        "center_lat": 22.6975,
+                        "shape": "circle",
+                        "radius": 20,
+                        "search_timeout": 1500,
+                        "targets": ["装甲车"],
+                    }],
+                }],
+            }))
+            self.assertEqual(r_dyn_ok["status"], "OK")
+            self.assertTrue(r_dyn_ok["validated"])
+
+            r_dyn_over = compile_and_plan({
+                "groups": [{
+                    "group_id": "G1",
+                    "uav_filter": {"uav_ids": ["UAV-125"]},
+                    "tasks": [{
+                        "action": "search",
+                        "place": "台北大直国防部联合作战指挥中心",
+                        "shape": "circle",
+                        "diameter": 200,
+                        "search_timeout": 2000,
+                        "targets": ["装甲车"],
+                    }],
+                }]
+            })
+            self.assertEqual(r_dyn_over["status"], "UNSUPPORTED_CAPABILITY")
+            self.assertEqual(r_dyn_over["issues"][0]["code"], "search_timeout_exceeded")
+            self.assertIn("1800", r_dyn_over["issues"][0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
-## 2026-12-09 搜索时限 1200s 硬上限门控、裸“逐圈”口径对齐与任务图覆盖巡逻摘要修复
+## 2026-12-09 动态搜索时限上限门控、裸“逐圈”口径对齐与任务图覆盖巡逻摘要修复
 
-在代码层新增单段搜索时限 `MAX_SEARCH_TIMEOUT_S = 1200.0` 硬上限前置门控（`search_timeout_exceeded`），支持顶层、组、任务及节点级自动拦截与多组隔离；同步在 `skills/mission-planning/SKILL.md` 澄清“整趟墙钟硬限时 (`wall_clock_total_timeout`)”与“搜索阶段超时上限 1200 秒（超限须如实传入交编译器拦截、严禁私自截断）”，并明确未指明“由外向内收 / 自圆心向外推”的普通“逐圈搜索 / 环形逐圈 / 圆面逐圈覆盖”均受支持、严禁误拦。
+在 `skills/flight-control/scripts/submit_queue_batch.py` 中将 `DEFAULT_SEARCH_TIMEOUT_S = 1200.0` 提取为单一配置源（与 `DEFAULT_MAX_DISTANCE_M` 一致），并在 `uav_runtime/capability_registry.py` 通过 `get_max_search_timeout_s()` 动态读取（支持环境变量 `UAV_MAX_SEARCH_TIMEOUT_S` 覆盖，否则自动读取 `submit_queue_batch.py` 的当前配置，不再写死 1200 秒），支持顶层、组、任务及节点级自动拦截与多组隔离；同步在 `skills/mission-planning/SKILL.md` 澄清“整趟墙钟硬限时 (`wall_clock_total_timeout`)”与“搜索阶段超时动态上限（当前默认 1200 秒/20 分钟，超限须如实传入交工具校验拦截、严禁私自截断）”，并明确未指明“由外向内收 / 自圆心向外推”的普通“逐圈搜索 / 环形逐圈 / 圆面逐圈覆盖”均受支持、严禁误拦。
 
 修复 `uav_runtime/graph_planner.py` 对 `patrol` 节点始终输出“边界巡逻”的摘要文案缺陷，按 `job_path_mode` 准确区分“覆盖巡逻”与“边界巡逻”，消除下游审阅与 RM 评测将覆盖巡逻误判为静默替换为边界巡逻的问题；同步补齐 `test_v15_mission_compiler.py` 与 `test_task_graph.py` 回归测试。
 

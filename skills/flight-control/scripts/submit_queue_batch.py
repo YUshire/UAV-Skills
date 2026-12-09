@@ -45,6 +45,7 @@ TOP_LEVEL_KEYS = {"cmd", "task_id", "step_id", "params"}
 COORDINATE_CMDS = {"follow_path", "patrol_move", "fuel_explore"}
 EARTH_RADIUS_M = 6378137.0
 DEFAULT_MAX_DISTANCE_M = 30000.0
+DEFAULT_SEARCH_TIMEOUT_S = 1200.0
 OUTPUT_DECIMALS = 6
 
 
@@ -253,7 +254,7 @@ def apply_skill_defaults(cmd: str, params: Dict[str, Any]) -> Dict[str, Any]:
     elif cmd == "fuel_explore":
         result.setdefault("max_vel", result.get("speed", 0.6))
         result.setdefault("max_acc", 0.5)
-        result.setdefault("timeout_sec", 1200.0)
+        result.setdefault("timeout_sec", DEFAULT_SEARCH_TIMEOUT_S)
     return result
 
 

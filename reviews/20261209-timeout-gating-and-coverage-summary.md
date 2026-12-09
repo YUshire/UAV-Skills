@@ -1,13 +1,13 @@
-# 2026-12-09 搜索时限 1200s 硬上限门控、裸“逐圈”口径对齐与任务图覆盖巡逻摘要修复同步说明
+# 2026-12-09 动态搜索时限上限门控、裸“逐圈”口径对齐与任务图覆盖巡逻摘要修复同步说明
 
-基于远程 `origin/main`（`d16d10e`，已合入 PR #16 原子技能自由组合路由），本次同步 2026-12-09 的智能体框架核心修复：单段自主搜索时限 1200 秒硬上限前置拦截、裸写“逐圈”与同心圆收缩/扩张的边界澄清、任务图覆盖巡逻摘要文案修正及对应回归测试。
+基于远程 `origin/main`（`d16d10e`，已合入 PR #16 原子技能自由组合路由），本次同步 2026-12-09 的智能体框架核心修复：基于飞控配置与环境变量动态读取的单段自主搜索时限上限门控、裸写“逐圈”与同心圆收缩/扩张的边界澄清、任务图覆盖巡逻摘要文案修正及对应回归测试。
 
 ## 改动清单（三段式）
 
 1、
-改动：在 `uav_runtime/capability_registry.py` 中新增常量 `MAX_SEARCH_TIMEOUT_S = 1200.0`、`UNSUPPORTED_CAPABILITIES["search_timeout_exceeded"]`（含别名 `search_timeout_limit` / `timeout_exceeded`）与 `_check_search_timeout` 检查函数，并在 `check_mission_capabilities` 中覆盖顶层、`groups`、`tasks` 及 `nodes`（含嵌套 `job` / `params`）的 `search_timeout` / `timeout_sec` 参数；同步更新 `wall_clock_total_timeout` 说明，且保留底层 `assemble_plan.py` / `submit_queue_batch.py` 默认 `1200.0` 秒与既有任务图接口不变。
-原因：批测中出现要求 30 分钟（1800 秒）限时搜索的任务，此前规划器仅在 `fuel_explore` 默认使用 1200 秒，未对显式超过 1200 秒的请求做确定性拦截，导致超限请求直接通过校验或被模型私自截断。
-影响：凡单段搜索时限严格大于 1200 秒的请求均由编译器确定性前置拦截（单组直接返回 `UNSUPPORTED_CAPABILITY`，多组独立任务按组隔离放行合法组）；`<= 1200` 秒的搜索阶段时限继续正常规划。
+改动：在 `skills/flight-control/scripts/submit_queue_batch.py` 将 `fuel_explore` 默认超时提取为可配置常量 `DEFAULT_SEARCH_TIMEOUT_S = 1200.0`（与 `DEFAULT_MAX_DISTANCE_M` 同构）；在 `uav_runtime/capability_registry.py` 新增 `get_max_search_timeout_s()`（优先级：环境变量 `UAV_MAX_SEARCH_TIMEOUT_S` > 动态读取 `submit_queue_batch.DEFAULT_SEARCH_TIMEOUT_S` > 兜底 `1200.0`）、`UNSUPPORTED_CAPABILITIES["search_timeout_exceeded"]`（含别名）与 `_check_search_timeout`，覆盖顶层、`groups`、`tasks` 及 `nodes`（含嵌套 `job` / `params`）的 `search_timeout` / `timeout_sec`。
+原因：此前对超过搜索上限的请求缺少确定性前置拦截，且上限本身应跟随飞控配置/运行环境动态生效，而非在校验器里写死为永久 1200 秒。
+影响：单段搜索时限严格大于当前配置上限时由编译器确定性前置拦截（单组返回 `UNSUPPORTED_CAPABILITY`，多组按组隔离放行合法组）；调高 `DEFAULT_SEARCH_TIMEOUT_S` 或设置 `UAV_MAX_SEARCH_TIMEOUT_S` 后上限自动同步放宽，无需改动门控代码。
 
 2、
 改动：更新 `skills/mission-planning/SKILL.md` 的能力边界与字段速查：明确**未指明“由外向内收 / 自圆心向外推”的普通“逐圈搜索 / 环形逐圈 / 圆面逐圈覆盖 / 多机交替逐圈”**均受支持、严禁误拦，仅明确要求“螺旋”或“由外向内收 / 自圆心向外推”时才拦截；同时区分整趟墙钟硬限时（`wall_clock_total_timeout`）与单段搜索限时（`search_timeout` 上限 1200 秒，超限须如实传入数值交工具拦截、严禁私自截断）。
@@ -23,6 +23,7 @@
 
 - `README.md`
 - `reviews/20261209-timeout-gating-and-coverage-summary.md`
+- `skills/flight-control/scripts/submit_queue_batch.py`
 - `skills/mission-planning/SKILL.md`
 - `uav_runtime/capability_registry.py`
 - `uav_runtime/graph_planner.py`
