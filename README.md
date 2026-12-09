@@ -1,5 +1,13 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-09 动态搜索时限上限门控、裸“逐圈”口径对齐与任务图覆盖巡逻摘要修复
+
+在 `skills/flight-control/scripts/submit_queue_batch.py` 中将 `DEFAULT_SEARCH_TIMEOUT_S = 1200.0` 提取为单一配置源（与 `DEFAULT_MAX_DISTANCE_M` 一致），并在 `uav_runtime/capability_registry.py` 通过 `get_max_search_timeout_s()` 动态读取（支持环境变量 `UAV_MAX_SEARCH_TIMEOUT_S` 覆盖，否则自动读取 `submit_queue_batch.py` 的当前配置，不再写死 1200 秒），支持顶层、组、任务及节点级自动拦截与多组隔离；同步在 `skills/mission-planning/SKILL.md` 澄清“整趟墙钟硬限时 (`wall_clock_total_timeout`)”与“搜索阶段超时动态上限（当前默认 1200 秒/20 分钟，超限须如实传入交工具校验拦截、严禁私自截断）”，并明确未指明“由外向内收 / 自圆心向外推”的普通“逐圈搜索 / 环形逐圈 / 圆面逐圈覆盖”均受支持、严禁误拦。
+
+修复 `uav_runtime/graph_planner.py` 对 `patrol` 节点始终输出“边界巡逻”的摘要文案缺陷，按 `job_path_mode` 准确区分“覆盖巡逻”与“边界巡逻”，消除下游审阅与 RM 评测将覆盖巡逻误判为静默替换为边界巡逻的问题；同步补齐 `test_v15_mission_compiler.py` 与 `test_task_graph.py` 回归测试。
+
+编号“改动／原因／影响”、改动清单与全量单测验证见 [本次同步说明](reviews/20261209-timeout-gating-and-coverage-summary.md)。
+
 ## 2026-12-07 统一声明式任务编译器（v1.5）、四类确定性门控与统一交付草稿更新
 
 在保留 7 个 Skill 及单项脚本入口的基础上，新增统一声明式任务编译入口 `skills/mission-planning/scripts/plan_mission.py`，通过 `capability_registry.py` → `ir_resolver.py` → `mission_compiler.py` → `draft_renderer.py` 四段管线将完整规划任务收敛为 1 步编译求解，并引入零依赖繁简/同音地名匹配 `place_phonetics.py`；同步为既有流水线与任务图补齐 `delivery_draft.py` 统一交付草稿及外置 `actions_file` 自动同步。

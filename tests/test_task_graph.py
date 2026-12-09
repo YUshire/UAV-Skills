@@ -2,7 +2,7 @@
 import unittest
 
 from uav_runtime.atomic.common import AtomicError
-from uav_runtime.graph_planner import compute
+from uav_runtime.graph_planner import _reply, compute
 from uav_runtime.task_graph import validate, scenarios
 
 
@@ -17,6 +17,14 @@ def graph(*nodes, edges=(), **kwargs):
 
 
 class GraphContractTests(unittest.TestCase):
+    def test_patrol_summary_follows_path_mode(self):
+        request = graph(area("A", path_mode="coverage"), area("B", path_mode="boundary", laps=2))
+        reply = _reply(validate(request), [], "PLANNED", request)
+        lines = reply.splitlines()
+        self.assertIn("覆盖巡逻", lines[1])
+        self.assertIn("边界巡逻", lines[2])
+        self.assertIn("2圈", lines[2])
+
     def test_cycle_rejected(self):
         with self.assertRaises(AtomicError):
             validate(graph(area("A"), area("B"), edges=[{"from":"A","to":"B"}, {"from":"B","to":"A"}]))

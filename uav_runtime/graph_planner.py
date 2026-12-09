@@ -1142,6 +1142,7 @@ def _reply(graph, variants, state, request):
         prefix = ("；".join(conditions) if node["join"] == "all" else "任一满足：" + "；".join(conditions)) if conditions else "开始时"
         actor = node.get("uav_id") or ("由发现目标的执行机" if node.get("actor_mode") == "discoverer" else "按分支分配执行机")
         details = []
+        action_label = LABELS[kind]
         if node.get("job"):
             job = node["job"]
             details.append(job.get("name") or job.get("place") or ("目标发现位置周围" if "center_from" in job else "指定区域"))
@@ -1149,8 +1150,11 @@ def _reply(graph, variants, state, request):
                 details.append(f"半径{job['radius']:g}米")
             elif job.get("shape") == "rectangle" and all(k in job for k in ("length", "width")):
                 details.append(f"东西{job['length']:g}米、南北{job['width']:g}米的矩形")
-            if job_path_mode(job, kind) == "boundary":
+            path_mode = job_path_mode(job, kind)
+            if path_mode == "boundary":
                 details.append(str(job.get("laps", 1)) + "圈")
+            elif kind == "patrol":
+                action_label = "覆盖巡逻"
             if job.get("entry_side"):
                 details.append(f"从{ {'south':'南','north':'北','east':'东','west':'西'}.get(job['entry_side'], job['entry_side']) }侧切入")
             if job.get("direction"):
@@ -1175,7 +1179,7 @@ def _reply(graph, variants, state, request):
             details.append("持续时间未指定，待补")
         if "until_step" in params:
             details.append("持续到" + params["until_step"] + "完成")
-        lines.append(f"{nid}：{prefix}，{actor}{LABELS[kind]}" + ("，" + "，".join(details) if details else "") + "。")
+        lines.append(f"{nid}：{prefix}，{actor}{action_label}" + ("，" + "，".join(details) if details else "") + "。")
     lines.append(f"任务基础航高{graph['flight_alt']:g}米；多机按任务固定顺序间隔0.3米错高，公共步骤跨分支保持一致。")
     if "speed" in request:
         lines.append(f"指定速度{request['speed']:g}米/秒，按机型上限核验。")

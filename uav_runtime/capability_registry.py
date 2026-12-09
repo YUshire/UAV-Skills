@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
+import math
+import os
 from typing import Any
+
+from .paths import ROOT
 
 # The 7 low-level flight-control operators validated by submit_queue_batch.py.
 ATOMIC_OPERATORS = (
@@ -18,6 +23,29 @@ ATOMIC_OPERATORS = (
 SUPPORTED_GEOMETRY_MODES = ("coverage", "boundary")
 SUPPORTED_PARTITIONS = ("auto", "grid", "perimeter", "strip", "sector")
 SUPPORTED_SHAPES = ("circle", "rectangle")
+_FALLBACK_SEARCH_TIMEOUT_S = 1200.0
+
+
+def get_max_search_timeout_s() -> float:
+    """Dynamically resolve max search_timeout: env UAV_MAX_SEARCH_TIMEOUT_S > submit_queue_batch.DEFAULT_SEARCH_TIMEOUT_S."""
+    env_raw = os.environ.get("UAV_MAX_SEARCH_TIMEOUT_S")
+    if env_raw is not None and env_raw.strip():
+        try:
+            val = float(env_raw.strip())
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    script_path = ROOT / "skills/flight-control/scripts/submit_queue_batch.py"
+    if script_path.is_file():
+        spec = importlib.util.spec_from_file_location("_cap_submit_queue_batch", script_path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            raw = getattr(mod, "DEFAULT_SEARCH_TIMEOUT_S", None)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
+                return float(raw)
+    return _FALLBACK_SEARCH_TIMEOUT_S
 
 SUPPORTED_INTERFACE_ACTIONS = (
     "record_start",
@@ -74,8 +102,13 @@ UNSUPPORTED_CAPABILITIES: dict[str, dict[str, str]] = {
     },
     "wall_clock_total_timeout": {
         "label": "含起降转场在内的整趟严格墙钟限时硬终止",
-        "reason": "当前超时字段仅控制区域自主搜索阶段时长（默认上限），无法保证含起降与往返转场在内的整任务严格按总墙钟限时硬终止。",
+        "reason": "当前超时字段仅控制区域自主搜索阶段时长（上限以系统当前搜索时限配置为准），无法保证含起降与往返转场在内的整任务严格按总墙钟限时硬终止。",
         "alternative": "可改为设置搜索阶段时限，并参考整趟预计耗时评估是否满足时间要求。",
+    },
+    "search_timeout_exceeded": {
+        "label": "搜索阶段超时上限超出系统当前配置范围",
+        "reason": "请求的区域自主搜索阶段时长超出了系统当前配置的搜索时限上限。",
+        "alternative": "可将搜索阶段时限调整至系统当前允许的上限以内后重新规划。",
     },
 }
 
@@ -103,6 +136,8 @@ _CAPABILITY_ALIASES = {
     "infinite_loop": "periodic_schedule",
     "total_timeout": "wall_clock_total_timeout",
     "strict_total_timeout": "wall_clock_total_timeout",
+    "search_timeout_limit": "search_timeout_exceeded",
+    "timeout_exceeded": "search_timeout_exceeded",
 }
 
 
@@ -274,9 +309,40 @@ def _collect_requested_caps(obj: dict[str, Any], scope: str) -> list[dict[str, s
     return issues
 
 
+def _check_search_timeout(obj: dict[str, Any], scope: str, max_timeout_s: float | None = None) -> list[dict[str, str]]:
+    """Block search_timeout / timeout_sec values strictly exceeding current dynamic search timeout limit."""
+    limit = get_max_search_timeout_s() if max_timeout_s is None else max_timeout_s
+    candidates: list[dict[str, Any]] = [obj]
+    for sub_key in ("job", "params"):
+        sub = obj.get(sub_key)
+        if isinstance(sub, dict):
+            candidates.append(sub)
+    for src in candidates:
+        for key in ("search_timeout", "timeout_sec"):
+            raw = src.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val > limit:
+                return [{
+                    "kind": "UNSUPPORTED_CAPABILITY",
+                    "code": "search_timeout_exceeded",
+                    "scope": scope,
+                    "label": f"搜索时限 {val:g} 秒超出系统当前上限（{limit:g} 秒）",
+                    "reason": f"{scope} 请求的搜索阶段时限为 {val:g} 秒，超出系统当前配置的搜索时限上限 {limit:g} 秒。",
+                    "alternative": f"可将搜索阶段时限调整至 {limit:g} 秒以内后重新规划，或调高系统搜索时限配置。",
+                }]
+    return []
+
+
 def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
     """Inspect top-level, group-level, and task/node-level capabilities & explicit shapes."""
+    max_timeout_s = get_max_search_timeout_s()
     top_issues = _collect_requested_caps(ir, "全局任务")
+    top_issues.extend(_check_search_timeout(ir, "全局任务", max_timeout_s))
     group_issues: dict[str, list[dict[str, str]]] = {}
 
     if isinstance(ir.get("groups"), list):
@@ -285,10 +351,12 @@ def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
                 continue
             gid = str(grp.get("group_id") or f"G{idx}")
             g_iss = _collect_requested_caps(grp, gid)
+            g_iss.extend(_check_search_timeout(grp, gid, max_timeout_s))
             for t_idx, task in enumerate(grp.get("tasks") or [], 1):
                 if isinstance(task, dict):
                     t_label = f"{gid}.{task.get('job_id') or task.get('id') or f'T{t_idx}'}"
                     g_iss.extend(_collect_requested_caps(task, t_label))
+                    g_iss.extend(_check_search_timeout(task, t_label, max_timeout_s))
                     g_iss.extend(_check_geometry_spec(task, t_label))
             if g_iss:
                 group_issues[gid] = g_iss
@@ -298,6 +366,7 @@ def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
             if isinstance(task, dict):
                 t_label = str(task.get("job_id") or task.get("id") or f"T{t_idx}")
                 g_iss.extend(_collect_requested_caps(task, t_label))
+                g_iss.extend(_check_search_timeout(task, t_label, max_timeout_s))
                 g_iss.extend(_check_geometry_spec(task, t_label))
         if g_iss:
             group_issues["G1"] = g_iss
@@ -307,6 +376,7 @@ def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
             if isinstance(node, dict):
                 n_label = str(node.get("id") or f"N{n_idx}")
                 top_issues.extend(_collect_requested_caps(node, n_label))
+                top_issues.extend(_check_search_timeout(node, n_label, max_timeout_s))
                 top_issues.extend(_check_geometry_spec(node, n_label))
 
     return {

@@ -11,8 +11,8 @@ description: 总控任务规划与可行性评估入口：通过声明式编译�
 - **机载载荷（仅 3 类）**：`高清相机`、`红外相机`、`激光雷达`（纯空中感知平台，无投放/吊运/抓取/搬运/载人/喷洒/布线/挂物/喊话广播/通信中继/干扰/打击/气体或磁探等装置）。
 - **飞控底层动作（7 个）**：`arm`、`takeoff`、`follow_path`（航点飞行）、`patrol_move`（边界绕飞）、`fuel_explore`（区域探索）、`hover`（悬停）、`land`（降落）；**区域路径（2 种）**：`coverage`（弓字形/扇区/网格覆盖）、`boundary`（外边界绕飞）；另支持预留接口动作（`scan`/`track`/`observe`/`report`/`photo`/`record_start`/`record_stop`/`set_mode`/`wait`/`transit`/`return`）。
 - **4 类必须拦截的情形**（单机多步或多机共担耦合任务任一步受阻则整条拦截；完全独立的异机多组按组隔离，受阻组拦截、合法组照常规划）：
-  1. **能力不匹配**：要求系统没有的硬件或作业（投放/吊运/喊话/喷洒/布线/干扰/打击/特种检测等），或**由外向内/自圆心向外一圈圈收缩/扩张（类螺旋/同心圆）**、实体去重计数达标停止、边巡边报进度、禁飞区动态绕行、遇障升高避障、跨趟定时循环、整趟墙钟硬限时 → 写入对应组的 `requested_capabilities` 交工具拦截（支持直接写中文能力名），**严禁**写进 `description` 保留或删掉后继续规划。
-     - **区分（勿误拦）**：**沿外边界绕飞 N 圈**、**多机交替逐圈 / 分区配合**（多机按段/分区接力）与单机弓字形/扇区覆盖均受支持，**不是**由外向内/自圆心向外的螺旋同心圆，正常规划；“沿边界连续巡逻 N 周”指绕飞 N 圈；“保持通信链路”作运行前提不拦截。
+  1. **能力不匹配**：要求系统没有的硬件或作业（投放/吊运/喊话/喷洒/布线/干扰/打击/特种检测等），或**由外向内/自圆心向外一圈圈收缩/扩张（类螺旋/同心圆）**、实体去重计数达标停止、边巡边报进度、禁飞区动态绕行、遇障升高避障、跨趟定时循环、整趟墙钟硬限时、单段搜索时限超系统当前上限 → 写入对应组的 `requested_capabilities` 交工具拦截（支持直接写中文能力名），**严禁**写进 `description` 保留或删掉后继续规划。
+     - **区分（勿误拦）**：**沿外边界绕飞 N 圈**、**未指明“由外向内收 / 自圆心向外推”的普通“逐圈搜索 / 环形逐圈 / 圆面逐圈覆盖 / 多机交替逐圈”**及单机弓字形/扇区覆盖均受支持（直接正常规划，严禁误拦；**仅**明确写“螺旋”或“由外向内收 / 自圆心向外推”才拦截）；“沿边界连续巡逻 N 周”指绕飞 N 圈；“保持通信链路”作运行前提不拦截。
   2. **地点或尺寸缺失**：未给出明确地名、坐标或相对偏移基准点，或自定形状/偏移新区域缺数值尺寸（含“适中/大致/不明”或 null）→ 留空交工具触发 `NEEDS_CLARIFICATION` 或直接反问，**严禁**默认无人机登记起飞点、擅自从地点库挑地或借用原库尺寸。
   3. **搜索目标缺失**：凡搜索/搜寻/排查/查找或“发现目标后……”任务必须如实填 `action: "search"`，缺目标时留空 `targets` 交工具拦截或反问（可询问是否改巡逻），严禁擅自改写为 `patrol` 绕过。
   4. **违背物理常识**：目标、状态或空间环境明显违背物理/地理常识（如陆地阵地搜海底潜艇、楼顶航母、空中倒立/悬浮/游泳/潜水/200 节行驶的装甲车、海底移动或高速滑行的地面设施、“会隐身”目标等）→ 写入该组 `commonsense_issues` 交工具拦截（或直接拒绝），不当普通文本塞进 `targets` 规划。
@@ -34,14 +34,14 @@ description: 总控任务规划与可行性评估入口：通过声明式编译�
 顶层字段：
 - `mode`：`"plan"`（默认）或 `"feasibility_only"`（只评估可行性，不写交付文件、不展示动作序列）。
 - `env`（可选）：`{"wind_speed_mps": 13, "temperature_c": 25}`（有明确天气/风速/温度要求时必填，工具自动校验机队耐受极限）。
-- `requested_capabilities`（可选数组，支持写顶层或单组内）：填入标准超界键（`"spiral_path"` 螺旋由外向内/由内向外、`"concentric_rings"` 由外向内或自圆心向外逐圈收缩扩张、`"entity_count_stop"`、`"streaming_progress"`、`"nofly_reroute"`、`"dynamic_obstacle_avoidance"`、`"periodic_schedule"`、`"wall_clock_total_timeout"`）或任意未支持硬件/作业的中文名称（如 `"机载喊话器喊话"`、`"投掷灭火弹"`、`"布设通信线缆"`），工具自动隔离拦截。
+- `requested_capabilities`（可选数组，支持写顶层或单组内）：填入标准超界键（`"spiral_path"` 螺旋由外向内/由内向外、`"concentric_rings"` 由外向内或自圆心向外逐圈收缩扩张、`"entity_count_stop"`、`"streaming_progress"`、`"nofly_reroute"`、`"dynamic_obstacle_avoidance"`、`"periodic_schedule"`、`"wall_clock_total_timeout"`、`"search_timeout_exceeded"`）或任意未支持硬件/作业的中文名称（如 `"机载喊话器喊话"`、`"投掷灭火弹"`、`"布设通信线缆"`），工具自动隔离拦截。
 - `commonsense_issues`（可选数组，支持写顶层或单组内）：任务违背物理/地理常识时填入简要说明，工具自动隔离拦截。
 - `groups`（推荐，1 组或多组独立/共担机队）：每个组对象支持：
   - `group_id`：如 `"G1"`；`required_drones`（默认 `1`，共担时填 `2..5`）；`collaboration_mode`（多机共担/网格/分片/分段/交替逐圈默认省略，系统自动采用非阻塞分片协同；仅明确要求“同时刻同步抵达”时填 `"parallel"`）；`ordered`（同机多步默认 `true`）；`return_to_home`（默认 `true` 返航降落——即使含中段/末段 `hover` 待命，只要最终返航也省略或填 `true`；仅明确要求最终原地悬停不返航才填 `false`）；`flight_alt`、`speed`、`work_speed`。
   - `uav_filter`：`uav_ids`、`exclude_uavs`、`uav_series`（`"微型"`/`"小型"`/`"轻型"`）、`uav_model`（`"VTOL"`/`"MR"`）、`takeoff_mode`、`payload_all`（如 `["激光雷达","高清"]`）、`payload_any`、`where`（支持状态/资源字段任意过滤，如 `{"max_altitude":{"eq":500}}`、`{"max_endurance":{"min":91}}`、`{"cruise_speed":{"eq":10.6}}`、`{"max_wind_speed":{"eq":5}}`）、`prefer`（排序偏好如 `["max_endurance","dist_m"]`、`["battery_level"]`）。
   - `tasks`（组内按先后顺序的任务数组）：
     - `action`：区域动作 `"search"` / `"patrol"`；接口动作 `"transit"`、`"report"`、`"hover"` / `"wait"`、`"scan"`（对象放 `target`/`targets`，未指定激光雷达则不加 `payload`）、`"photo"`、`"record_start"`、`"record_stop"`、`"set_mode"`、`"track"`、`"observe"`、`"return"`、`"land"`。
-    - 地点与几何：`place`（登记地名或别名）、`offset`（`{"direction":"正东|西南|...","distance_m":56}`；偏移新区域若缺尺寸则留空交工具反问）、`center_lon`/`center_lat`、`shape`（`"circle"`/`"rectangle"`；指定形状缺尺寸则只填 `shape` 留空尺寸）、`radius`/`diameter`、`length`（东西向米）、`width`（南北向米）、`path_mode`（`"coverage"`/`"boundary"`）、`partition_mode`（`"auto"|"grid"|"perimeter"|"strip"|"sector"`）、`entry_side`（`"north"|"south"|"east"|"west"`）、`direction`（`"cw"|"ccw"`）、`laps`、`search_timeout`（默认 1200）。
+    - 地点与几何：`place`（登记地名或别名）、`offset`（`{"direction":"正东|西南|...","distance_m":56}`；偏移新区域若缺尺寸则留空交工具反问）、`center_lon`/`center_lat`、`shape`（`"circle"`/`"rectangle"`；指定形状缺尺寸则只填 `shape` 留空尺寸）、`radius`/`diameter`、`length`（东西向米）、`width`（南北向米）、`path_mode`（`"coverage"`/`"boundary"`）、`partition_mode`（`"auto"|"grid"|"perimeter"|"strip"|"sector"`）、`entry_side`（`"north"|"south"|"east"|"west"`）、`direction`（`"cw"|"ccw"`）、`laps`、`search_timeout`（搜索阶段限时，默认及上限由飞控配置动态决定，当前默认 1200 秒/20 分钟；若用户指定了搜索限时，**须如实传入数值交工具校验/拦截，严禁私自截断**；若限制含起降转场的整趟总时长则写 `wall_clock_total_timeout` 拦截）。
     - 目标：`targets`（如 `["移动的雷达车"]` 或对象数组，搜索任务必填）、`target`/`description`/`duration_s`/`mode`/`stop_condition`（接口动作参数）。
 
 ## 示例：多组独立机 + 相对偏移 + 巡逻/飞行/搜索（1 步完成）
