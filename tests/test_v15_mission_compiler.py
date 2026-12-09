@@ -533,6 +533,79 @@ class TestV2MissionCompiler(unittest.TestCase):
         self.assertEqual(r_norm["status"], "OK")
         self.assertEqual(r_norm["engine"], "task_graph")
 
+    def test_search_timeout_upper_bound_gating(self):
+        # 1) Task-level search_timeout > 1200 must be blocked cleanly
+        r_over = compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "uav_filter": {"uav_ids": ["UAV-125"]},
+                "tasks": [{
+                    "action": "search",
+                    "place": "台北大直国防部联合作战指挥中心",
+                    "shape": "circle",
+                    "diameter": 200,
+                    "search_timeout": 1500,
+                    "targets": ["装甲车"],
+                }],
+            }]
+        })
+        self.assertEqual(r_over["status"], "UNSUPPORTED_CAPABILITY")
+        self.assertFalse(r_over["artifact_created"])
+        self.assertEqual(r_over["issues"][0]["code"], "search_timeout_exceeded")
+        self._assert_clean_draft(r_over["summary"]["delivery_draft"])
+
+        # 2) Multi-group isolation: G1 (1800s) blocked, G2 valid transit/patrol succeeds
+        r_iso = self._track(compile_and_plan({
+            "groups": [
+                {
+                    "group_id": "G1",
+                    "uav_filter": {"uav_ids": ["UAV-125"]},
+                    "tasks": [{
+                        "action": "search",
+                        "place": "台北大直国防部联合作战指挥中心",
+                        "shape": "circle",
+                        "diameter": 200,
+                        "search_timeout": 1800,
+                        "targets": ["装甲车"],
+                    }],
+                },
+                {
+                    "group_id": "G2",
+                    "uav_filter": {"uav_ids": ["UAV-391"]},
+                    "tasks": [
+                        {"action": "patrol", "center_lon": 121.576, "center_lat": 24.986187, "shape": "circle", "radius": 20, "laps": 1},
+                    ],
+                },
+            ]
+        }))
+        self.assertEqual(r_iso["status"], "OK")
+        blocked = [b for b in r_iso["summary"].get("blocked_subtasks") or [] if b.get("scope") and "G1" in b["scope"]]
+        self.assertTrue(blocked, r_iso["summary"].get("blocked_subtasks"))
+        self.assertIn("1800", blocked[0]["reason"])
+        self.assertEqual([p["uav_id"] for p in r_iso["summary"]["participants"]], ["UAV-391"])
+        self._assert_clean_draft(r_iso["summary"]["delivery_draft"])
+
+        # 3) Valid search_timeout (600) and exact boundary (1200) must compile cleanly
+        for limit in (600, 1200):
+            r_ok = self._track(compile_and_plan({
+                "mode": "feasibility_only",
+                "groups": [{
+                    "group_id": "G1",
+                    "uav_filter": {"uav_ids": ["UAV-125"]},
+                    "tasks": [{
+                        "action": "search",
+                        "center_lon": 120.300813,
+                        "center_lat": 22.6975,
+                        "shape": "circle",
+                        "radius": 20,
+                        "search_timeout": limit,
+                        "targets": ["装甲车"],
+                    }],
+                }],
+            }))
+            self.assertEqual(r_ok["status"], "OK", limit)
+            self.assertTrue(r_ok["validated"], limit)
+
 
 if __name__ == "__main__":
     unittest.main()

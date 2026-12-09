@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 # The 7 low-level flight-control operators validated by submit_queue_batch.py.
@@ -18,6 +19,7 @@ ATOMIC_OPERATORS = (
 SUPPORTED_GEOMETRY_MODES = ("coverage", "boundary")
 SUPPORTED_PARTITIONS = ("auto", "grid", "perimeter", "strip", "sector")
 SUPPORTED_SHAPES = ("circle", "rectangle")
+MAX_SEARCH_TIMEOUT_S = 1200.0
 
 SUPPORTED_INTERFACE_ACTIONS = (
     "record_start",
@@ -74,8 +76,13 @@ UNSUPPORTED_CAPABILITIES: dict[str, dict[str, str]] = {
     },
     "wall_clock_total_timeout": {
         "label": "含起降转场在内的整趟严格墙钟限时硬终止",
-        "reason": "当前超时字段仅控制区域自主搜索阶段时长（默认上限），无法保证含起降与往返转场在内的整任务严格按总墙钟限时硬终止。",
+        "reason": "当前超时字段仅控制区域自主搜索阶段时长（上限 1200 秒 / 20 分钟），无法保证含起降与往返转场在内的整任务严格按总墙钟限时硬终止。",
         "alternative": "可改为设置搜索阶段时限，并参考整趟预计耗时评估是否满足时间要求。",
+    },
+    "search_timeout_exceeded": {
+        "label": "搜索阶段超时上限超出系统支持范围（最大 1200 秒）",
+        "reason": "当前区域自主搜索阶段时长上限最大仅支持 1200 秒（20 分钟），超出该上限的搜索时限要求系统无法支持。",
+        "alternative": "可将搜索阶段时限调整至 1200 秒（20 分钟）以内后重新规划。",
     },
 }
 
@@ -103,6 +110,8 @@ _CAPABILITY_ALIASES = {
     "infinite_loop": "periodic_schedule",
     "total_timeout": "wall_clock_total_timeout",
     "strict_total_timeout": "wall_clock_total_timeout",
+    "search_timeout_limit": "search_timeout_exceeded",
+    "timeout_exceeded": "search_timeout_exceeded",
 }
 
 
@@ -274,9 +283,38 @@ def _collect_requested_caps(obj: dict[str, Any], scope: str) -> list[dict[str, s
     return issues
 
 
+def _check_search_timeout(obj: dict[str, Any], scope: str) -> list[dict[str, str]]:
+    """Block search_timeout / timeout_sec values strictly exceeding MAX_SEARCH_TIMEOUT_S."""
+    candidates: list[dict[str, Any]] = [obj]
+    for sub_key in ("job", "params"):
+        sub = obj.get(sub_key)
+        if isinstance(sub, dict):
+            candidates.append(sub)
+    for src in candidates:
+        for key in ("search_timeout", "timeout_sec"):
+            raw = src.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val > MAX_SEARCH_TIMEOUT_S:
+                return [{
+                    "kind": "UNSUPPORTED_CAPABILITY",
+                    "code": "search_timeout_exceeded",
+                    "scope": scope,
+                    "label": f"搜索时限 {val:g} 秒超出系统上限（最大 {int(MAX_SEARCH_TIMEOUT_S)} 秒）",
+                    "reason": f"{scope} 请求的搜索阶段时限为 {val:g} 秒，超出系统当前最大支持上限 {int(MAX_SEARCH_TIMEOUT_S)} 秒（20 分钟）。",
+                    "alternative": UNSUPPORTED_CAPABILITIES["search_timeout_exceeded"]["alternative"],
+                }]
+    return []
+
+
 def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
     """Inspect top-level, group-level, and task/node-level capabilities & explicit shapes."""
     top_issues = _collect_requested_caps(ir, "全局任务")
+    top_issues.extend(_check_search_timeout(ir, "全局任务"))
     group_issues: dict[str, list[dict[str, str]]] = {}
 
     if isinstance(ir.get("groups"), list):
@@ -285,10 +323,12 @@ def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
                 continue
             gid = str(grp.get("group_id") or f"G{idx}")
             g_iss = _collect_requested_caps(grp, gid)
+            g_iss.extend(_check_search_timeout(grp, gid))
             for t_idx, task in enumerate(grp.get("tasks") or [], 1):
                 if isinstance(task, dict):
                     t_label = f"{gid}.{task.get('job_id') or task.get('id') or f'T{t_idx}'}"
                     g_iss.extend(_collect_requested_caps(task, t_label))
+                    g_iss.extend(_check_search_timeout(task, t_label))
                     g_iss.extend(_check_geometry_spec(task, t_label))
             if g_iss:
                 group_issues[gid] = g_iss
@@ -298,6 +338,7 @@ def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
             if isinstance(task, dict):
                 t_label = str(task.get("job_id") or task.get("id") or f"T{t_idx}")
                 g_iss.extend(_collect_requested_caps(task, t_label))
+                g_iss.extend(_check_search_timeout(task, t_label))
                 g_iss.extend(_check_geometry_spec(task, t_label))
         if g_iss:
             group_issues["G1"] = g_iss
@@ -307,6 +348,7 @@ def check_mission_capabilities(ir: dict[str, Any]) -> dict[str, Any]:
             if isinstance(node, dict):
                 n_label = str(node.get("id") or f"N{n_idx}")
                 top_issues.extend(_collect_requested_caps(node, n_label))
+                top_issues.extend(_check_search_timeout(node, n_label))
                 top_issues.extend(_check_geometry_spec(node, n_label))
 
     return {
