@@ -52,7 +52,12 @@ def get_session_messages(session_key: str):
 def set_session_key(session_key: str):
     """设置当前的 session_key（由外部调用者在 run() 前设置）。
     基于 ContextVar，设置只在当前协程上下文生效，并发安全。"""
-    _session_key_context.set(session_key)
+    return _session_key_context.set(session_key)
+
+
+def reset_session_key(token) -> None:
+    """恢复先前的 session_key 上下文。"""
+    _session_key_context.reset(token)
 
 
 def get_session_key():

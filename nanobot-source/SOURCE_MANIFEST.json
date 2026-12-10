@@ -18,7 +18,7 @@
     "nanobot/agent/autocompact.py": "ce8e3ce59a4119a1c2e07feff3a6378cab6c15ed33246d071e99a7748b33c6e8",
     "nanobot/agent/context.py": "7a1d6c982d07e7f9f14446c1d21006800a6b0af41842d5d084758de5f8cdda06",
     "nanobot/agent/hook.py": "49eda40fe67c947f917bddf4786e09451c54ab0d0f52c3abc6674aca1bec09a9",
-    "nanobot/agent/loop.py": "d2787fa6da58e9a5eb3437840b0c768852f9d119d28a5baebdd53af5ae80b5e9",
+    "nanobot/agent/loop.py": "80a4a42a48292176c98438d0a34fcd213f3bd12cd51ebefae87a85be5f5bf401",
     "nanobot/agent/memory.py": "217a6bb421b5b66cebcfcf985e7a46e1c57c8c21fda1bb480aca05f023c85551",
     "nanobot/agent/runner.py": "0a56ecd17e9d37bdcec5a9582c548b04b009150fa6b1122696526b13f05c0d56",
     "nanobot/agent/skills.py": "42bc7c8422ad06352e9a5d6f0a00a361d3303bdea9f7d73598e93a63bdebd695",
@@ -82,7 +82,7 @@
     "nanobot/nanobot.py": "7b690897f3a38c5793f9ee287a591baf430ea5be47a567a9a72dccd400eb4026",
     "nanobot/providers/__init__.py": "f23f8e8841afbd963cb1ae10b2dd054c74340c464fd1936815e9b39d44883906",
     "nanobot/providers/anthropic_provider.py": "898477f2972deb64b011b5d480a27c087898af41d4f5ce1365edcb975ea5e131",
-    "nanobot/providers/api_logger.py": "66af3b9f9f92add28ad6b017b502712dac0ec78a16d2a9499f92a877e1016968",
+    "nanobot/providers/api_logger.py": "41afa29c5c8d6a57e6c2d72d0d275c14e1a067a1dd018a200f8aec3e46e0ae4d",
     "nanobot/providers/azure_openai_provider.py": "6c73d70948a375f9cd0748654dfe7f9dd0b8b6d05b14d2c25e4b3a1ceb074c9f",
     "nanobot/providers/base.py": "6203f0978c44c4ac9a5d947ddb4bb12e73d41a6b6ed0201260496b3f2525e63c",
     "nanobot/providers/github_copilot_provider.py": "828344d19f0be4cffbdb277ce1a7c325799a2c92e19a7dbb2c12ce37c6fc0792",
@@ -131,7 +131,8 @@
     "pyproject.toml": "140bf2b27c7cc50e22acaa47b09a0f291898827c81554c9787265a0397393aea",
     "tests/agent/test_runner.py": "66ee8bff2f28fe023837c9c2689c401a7ff2e262c0847c29660c2582957d4228",
     "tests/providers/test_generation_budget_logging.py": "9a04d2b8c76f8cc038c85055f88c4e97316e4bb8d51fd0ace16f0bb5ccbed7c8",
-    "nanobot/agent/tools/tmp_remap.py": "066374cb98f040b1dae330d3178688ff8d2737e44b0dabe25a896c0e2d458c12"
+    "nanobot/agent/tools/tmp_remap.py": "fa2bc38f93e04f953e6bb56979de121d033c521a5a4d738316a03de929ed7d4a",
+    "tests/tools/test_session_request_isolation.py": "c9bd248e574209df0eb16e7d8dc1092304856ae4c3faa997dcaad3ca733e34d8"
   },
   "modified_or_removed_tracked": [
     "nanobot/agent/context.py",
