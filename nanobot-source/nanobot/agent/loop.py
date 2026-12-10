@@ -1084,10 +1084,21 @@ class AgentLoop:
             channel=channel, sender_id="user", chat_id=chat_id,
             content=content, media=media or [],
         )
-        return await self._process_message(
-            msg,
-            session_key=session_key,
-            on_progress=on_progress,
-            on_stream=on_stream,
-            on_stream_end=on_stream_end,
-        )
+        token = None
+        try:
+            from nanobot.providers.api_logger import get_session_key, reset_session_key, set_session_key
+            if session_key and get_session_key() != session_key:
+                token = set_session_key(session_key)
+        except ImportError:
+            reset_session_key = None
+        try:
+            return await self._process_message(
+                msg,
+                session_key=session_key,
+                on_progress=on_progress,
+                on_stream=on_stream,
+                on_stream_end=on_stream_end,
+            )
+        finally:
+            if token is not None and reset_session_key is not None:
+                reset_session_key(token)

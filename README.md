@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-10 nanobot 并发会话 `artifacts/requests/` 路径隔离治理
+
+治理高并发批测与在线 RL Rollout 中多会话写入同名规划请求文件（`artifacts/requests/*.json`）导致的隐性覆写竞态：在 `nanobot-source/nanobot/providers/api_logger.py` 与 `nanobot-source/nanobot/agent/loop.py` 中围绕 `process_direct()` 自动维护 `ContextVar` 级 `session_key` 绑定与安全恢复，并在 `nanobot-source/nanobot/agent/tools/tmp_remap.py` 对文件读写（`remap_path`）与 Shell 执行（`remap_command`）统一透明隔离至 `artifacts/requests/_sessions/<sha256(session_key)[:12]>/`，保证幂等且不误伤无关目录与无会话调用。
+
+同步新增 `nanobot-source/tests/tools/test_session_request_isolation.py`（含 16 并发协程同文件名读写编辑执行端到端压力测试）并更新 `nanobot-source/SOURCE_MANIFEST.json` 校验指纹。编号“改动／原因／影响”、改动清单与验证记录见 [本次同步说明](reviews/20261210-nanobot-session-request-isolation.md)。
+
 ## 2026-12-09 动态搜索时限上限门控、裸“逐圈”口径对齐与任务图覆盖巡逻摘要修复
 
 在 `skills/flight-control/scripts/submit_queue_batch.py` 中将 `DEFAULT_SEARCH_TIMEOUT_S = 1200.0` 提取为单一配置源（与 `DEFAULT_MAX_DISTANCE_M` 一致），并在 `uav_runtime/capability_registry.py` 通过 `get_max_search_timeout_s()` 动态读取（支持环境变量 `UAV_MAX_SEARCH_TIMEOUT_S` 覆盖，否则自动读取 `submit_queue_batch.py` 的当前配置，不再写死 1200 秒），支持顶层、组、任务及节点级自动拦截与多组隔离；同步在 `skills/mission-planning/SKILL.md` 澄清“整趟墙钟硬限时 (`wall_clock_total_timeout`)”与“搜索阶段超时动态上限（当前默认 1200 秒/20 分钟，超限须如实传入交工具校验拦截、严禁私自截断）”，并明确未指明“由外向内收 / 自圆心向外推”的普通“逐圈搜索 / 环形逐圈 / 圆面逐圈覆盖”均受支持、严禁误拦。
