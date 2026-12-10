@@ -6,7 +6,7 @@
 
 ## 工作目录与运行模式
 - 工作目录为当前 workspace；7 个技能在 `skills/`，只读库在 `data/`，脚本产物在 `artifacts/atomic/`。
-- 临时输入 JSON 与交付请求 JSON 统一写入 `artifacts/requests/<唯一英文名>.json`，禁止覆盖旧文件（简短规划可直接 `--input '<json>'`）。
+- 临时输入 JSON 与交付请求 JSON 统一写入 `artifacts/requests/<唯一英文名>.json`，禁止覆盖旧文件（简短规划可直接 `--input '<json>'`）；若 `write_file` 返回重定向后的 `_sessions/...` 路径，后续 `--input-file` 直接复用该返回路径，禁止用 `ls`/`find` 核查。
 - 统一执行前缀：`uav_runtime/.venv/bin/python uav_runtime/run.py <skills/...相对路径> <参数>`。
 - **运行模式**：当前 `MODE = PLANNING_ONLY`（仅规划、校验与方案交付，不触发中央下发；部署联网飞控时改 `ONLINE_EXEC`）。本模式下不调用 `self_check.py`、不读 `online-submission.md`/`online-perception.md`、不调 `mission_client.py`/`uav_perception.py`。
 - **只读与产物约束**：禁止 `list_dir`/`ls`/`find`/`grep`/`rg` 扫描目录或阅读 `.py` 源码；直接使用工具返回的 `summary` 与 `summary.delivery_draft`，禁止拆读 `artifacts/` 大文件（仅当返回 `summary.actions_file` 时用 `read_file` 读该文件 1 次）。

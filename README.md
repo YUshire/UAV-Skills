@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-10 原子技能组合链路规范、载荷查询防错与会话重定向路径指引
+
+针对 `nanobot` 会话路径隔离上线及非规划原子技能自由组合场景，补充 3 处轻量规则加固：`AGENTS.md` 明确 `write_file` 返回 `_sessions/...` 重定向路径时由 `--input-file` 直接复用、严禁 `ls`/`find` 探查；`skills/data-query/SKILL.md` 明确 `uav_resource` 无 `payload` 列、查载荷统一使用 `uav_status.payload_status LIKE '%...%'` 以兼顾组合载荷；`skills/mission-orchestration/SKILL.md` 固定真实机队分步分配测算链路 `prepare_candidates + query_location → resolve_jobs → planning_routes(costs) → allocate`，禁止跳过 `resolve_jobs` 手拼成本矩阵。
+
+编号“改动／原因／影响”、全仓差异核对表与 101 项单测验证见 [本次同步说明](reviews/20261210-atomic-skill-and-session-path-rules.md)。
+
 ## 2026-12-10 nanobot 并发会话 `artifacts/requests/` 路径隔离治理
 
 治理高并发批测与在线 RL Rollout 中多会话写入同名规划请求文件（`artifacts/requests/*.json`）导致的隐性覆写竞态：在 `nanobot-source/nanobot/providers/api_logger.py` 与 `nanobot-source/nanobot/agent/loop.py` 中围绕 `process_direct()` 自动维护 `ContextVar` 级 `session_key` 绑定与安全恢复，并在 `nanobot-source/nanobot/agent/tools/tmp_remap.py` 对文件读写（`remap_path`）与 Shell 执行（`remap_command`）统一透明隔离至 `artifacts/requests/_sessions/<sha256(session_key)[:12]>/`，保证幂等且不误伤无关目录与无会话调用。
