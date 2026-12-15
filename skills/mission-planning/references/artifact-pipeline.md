@@ -39,13 +39,13 @@
 - **`regions`（`resolve_jobs.py`）**：
   - 允许字段：`job_id, name, place, center_lon, center_lat, shape, radius, length, width, task_type, path_mode, partition_mode, entry_side, direction, laps, search_timeout, uav_id`（**`flight_alt` 不放此处，放 `fleet` 与 `costs` 顶层**）。用户给了形状与尺寸就完全以用户为准覆盖登记区；**只要用户明确指定了形状或以相对偏移定义了新作业中心、但缺对应形状/尺寸参数（或为 null），无论是否与登记区形状相同，严禁平移借用库尺寸，直接反问用户补全尺寸、不做规划**；圆形必填 `radius`；矩形填 `shape:"rectangle", length:<东西向米>, width:<南北向米>`；几何模式 `path_mode` 可选 `"coverage"`（平行往复覆盖）或 `"boundary"`（沿边界绕飞，支持 `laps` 圈数与 `direction:"cw"|"ccw"`）；多机分片模式 `partition_mode` 可选 `"auto"|"grid"|"perimeter"|"strip"|"sector"`（圆形按扇区划分覆盖时传 `"sector"`，小圆多机 `auto` 自动用扇区避免退化成直线；圆形和矩形边界共担均自动按外围周长/圆弧分段，贴边飞行不进入内部）；指定切入方位填 `entry_side:"south"|"north"|"east"|"west"`。
   - **【必看】按地名解析时**：凡 `jobs` 中任一项写了 `"place":"<地点名>"`，`regions.input` **必须同时传 `"places": <query_location 返回的 data 原数组>`**（全为经纬度作业时省略 `places`）。
-- **`costs`（`planning_routes.py`）**：同机“先…再…”设 `"ordered": true`；指定航高时传 `"flight_alt": <米>`；**结束动作与单/往返**：**未指定是否返航时省略 `return_to_home`（默认 `true`，按往返计算，结束后返航+`land`）**；仅当用户**明确要求盘旋/悬停/待命/不返航**时传 `"return_to_home": false`（只算单程，结束后自动原地 `hover`、不加返航与 `land`）。全局速度传 `speed`，**仅作业段慢速时传 `work_speed`（保持转场巡航速度）**；**不向 `costs` 传 `required_drones`/`allowed_assignments`**。
+- **`costs`（`planning_routes.py`）**：同机“先…再…”设 `"ordered": true`；指定航高时传 `"flight_alt": <米>`；**结束动作与单/往返**：**未指定是否返航时省略 `return_to_home`（默认 `true`，按往返计算，结束后返航+`land`）**；仅当用户**明确要求盘旋/悬停/待命/不返航**时传 `"return_to_home": false`（只算单程，结束后自动原地 `hover`、不加返航与 `land`）。全局速度传 `speed`（全速传 `"max"`），**仅作业段慢速时传 `work_speed`（保持转场巡航速度）**；**不向 `costs` 传 `required_drones`/`allowed_assignments`**。
 - **`allocation`（`allocate.py`）**：
   - 2~5 机共担/分段/分区协同同一作业（“分片包干”“分头巡查”“按扇区划分”“分段巡逻”“交替/接力绕飞”）：写成 **1 个作业**，在 `allocation.input` 增加 `"extra_constraints":{"required_drones":N,"collaboration_mode":"relay"}`（`N` 为 2~5，点名机时加 `"allowed_assignments":{"J1":["UAV-A","UAV-B",...]}`；**仅明确要求同时/同步抵达重叠作业时才省略或设 `"parallel"`**，不要求同时刻到达的分段/分头/包干/交替/接力统一用 `"relay"` 避免近机空等超预算），不手拆作业，分段/分片由 `build` 按 `1/N` 自动完成；
   - 无额外约束时省略 `extra_constraints`；多区共用同一批候选机但各区限定不同机号时，在 `extra_constraints.allowed_assignments` 逐作业列出各自允许机号。
 
 ## 默认值与路径归类
-- **默认值与错高**：未指定航高时省略 `flight_alt`，由工具按 `min(50 m, max_altitude)` 自动计算（多机自动 `+0.3 m` 错高防碰撞属正常设计）；巡逻默认 `1` 圈；搜索时限 `1200 s`；速度用逐机 `cruise_speed`；结束动作默认返航降落（省略 `return_to_home`），仅明确要求盘旋/悬停/待命/不返航时设 `return_to_home: false`。
+- **默认值与错高**：未指定航高时省略 `flight_alt`，由工具按 `min(50 m, max_altitude)` 自动计算（「高空」默认 `50 m`、「低空」默认 `10 m`，多机自动 `+0.3 m` 错高防碰撞属正常设计）；巡逻默认 `1` 圈；搜索时限 `1200 s`；速度用逐机 `cruise_speed`；结束动作默认返航降落（省略 `return_to_home`），仅明确要求盘旋/悬停/待命/不返航时设 `return_to_home: false`。
 - **路径与任务归类**：
   - “某地周围 N 米巡逻两圈” → 以该显式基准地中心为圆心、半径 `N` 米圆形（明确说距边界外扩时保留外扩语义）；“连续巡逻 N 周”指绕飞 `N` 圈；“保持通信链路”作运行前提不拦截。
   - 无特定目标的常规区域覆盖或绕边巡查用 `task_type:"patrol"`（`path_mode:"coverage"` 或 `"boundary"`）；搜索/排查/查找任务用 `task_type:"search"`，**必须具备明确且合理的搜索目标**。

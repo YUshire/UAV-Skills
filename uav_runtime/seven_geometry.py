@@ -41,6 +41,19 @@ def _records(rows, key, label, limit=64):
     return names
 
 
+_MAX_SPEED_TOKENS = frozenset({"max", "max_speed", "full", "full_speed"})
+
+
+def _is_max_speed_token(value):
+    return isinstance(value, str) and value.strip().lower() in _MAX_SPEED_TOKENS
+
+
+def _candidate_work_speed(prepared, candidate):
+    if prepared.get("requested_work_speed_is_max"):
+        return float(candidate["max_speed"])
+    return prepared.get("requested_work_speed") or candidate["planning_speed"]
+
+
 def _prepared(request, candidate_limit=64):
     candidates = deepcopy(required(request, "candidates"))
     jobs = deepcopy(required(request, "jobs"))
@@ -61,10 +74,12 @@ def _prepared(request, candidate_limit=64):
     if type(return_to_home) is not bool:
         raise AtomicError("INVALID_ARGUMENT", "return_to_home 须为布尔值")
     speed = request.get("speed")
-    if speed is not None:
+    speed_is_max = _is_max_speed_token(speed)
+    if speed is not None and not speed_is_max:
         speed = finite(speed, "speed", True)
     req_work_speed = request.get("work_speed")
-    if req_work_speed is not None:
+    work_speed_is_max = _is_max_speed_token(req_work_speed)
+    if req_work_speed is not None and not work_speed_is_max:
         req_work_speed = finite(req_work_speed, "work_speed", True)
     for candidate in candidates:
         uid = candidate["uav_id"]
@@ -86,7 +101,10 @@ def _prepared(request, candidate_limit=64):
             finite(candidate["max_flight_radius"], uid + ".max_flight_radius", True)
         if candidate.get("reserve_battery_percent") is not None:
             finite(candidate["reserve_battery_percent"], uid + ".reserve_battery_percent", True)
-        if speed is not None:
+        if speed_is_max:
+            candidate["planning_speed"] = float(candidate["max_speed"])
+            candidate["speed_source"] = "max_speed"
+        elif speed is not None:
             candidate["planning_speed"] = speed
             candidate["speed_source"] = "user"
         else:
@@ -155,7 +173,11 @@ def _prepared(request, candidate_limit=64):
         job["laps"] = job_laps
         fixed_speed = next((candidate["planning_speed"] for candidate in candidates
                             if candidate["uav_id"] == job.get("fixed_uav")), None)
-        job["work_speed"] = req_work_speed or speed or fixed_speed or min_planning
+        if work_speed_is_max:
+            fixed_max = next((float(c["max_speed"]) for c in candidates if c["uav_id"] == job.get("fixed_uav")), None)
+            job["work_speed"] = fixed_max or min(float(c["max_speed"]) for c in candidates)
+        else:
+            job["work_speed"] = req_work_speed or (None if speed_is_max else speed) or fixed_speed or min_planning
         if "search_timeout" in job:
             job["search_timeout"] = finite(job["search_timeout"], "jobs.search_timeout", True)
             if job_type != "search":
@@ -186,12 +208,15 @@ def _prepared(request, candidate_limit=64):
         job["fov_deg"] = fov
         job["search_lane_m"] = search_lane_m(altitude, fov)
     planning_speeds = [candidate["planning_speed"] for candidate in candidates]
+    work_summary = max(float(c["max_speed"]) for c in candidates) if work_speed_is_max else (req_work_speed or max(planning_speeds))
     return {"candidates": candidates, "jobs": jobs, "task_type": task_type,
             "flight_alt": altitude, "altitude_explicit": altitude_explicit,
             "laps": laps, "ordered": ordered,
             "return_to_home": return_to_home,
-            "speeds": {"transit": min(planning_speeds), "work": req_work_speed or max(planning_speeds)},
-            "requested_speed": speed, "requested_work_speed": req_work_speed}
+            "speeds": {"transit": min(planning_speeds), "work": work_summary},
+            "requested_speed": None if speed_is_max else speed,
+            "requested_work_speed": None if work_speed_is_max else req_work_speed,
+            "requested_work_speed_is_max": work_speed_is_max}
 
 
 _SCREENING_NEAREST_LIMIT = 5
@@ -445,7 +470,7 @@ def _task_probe(prepared, candidate, altitude, transfer_range):
     """Best single-job range/time check for one candidate at one altitude."""
     uid = candidate["uav_id"]
     speed = candidate["planning_speed"]
-    w_speed = prepared.get("requested_work_speed") or speed
+    w_speed = _candidate_work_speed(prepared, candidate)
     fov = candidate_fov_deg(candidate, prepared["jobs"][0].get("fov_deg") or 89.0)
     rows = []
     for index, job in enumerate(prepared["jobs"]):
@@ -482,7 +507,7 @@ def _multi_job_probe(prepared, candidate, altitude, transfer_range):
     """Single-aircraft multi-job route check (H -> J1 -> ... -> Jn -> H) at one altitude."""
     uid = candidate["uav_id"]
     speed = candidate["planning_speed"]
-    w_speed = prepared.get("requested_work_speed") or speed
+    w_speed = _candidate_work_speed(prepared, candidate)
     fov = candidate_fov_deg(candidate, prepared["jobs"][0].get("fov_deg") or 89.0)
     n = len(prepared["jobs"])
     mat = transfer_range[uid]
@@ -739,14 +764,13 @@ def costs(request):
             max_share = min(len(kept), 5) if not prepared["jobs"][0].get("fixed_uav") else 1
             share_plausible = False
             if max_share >= 2:
-                req_ws = prepared.get("requested_work_speed")
                 shared_ok = sum(
                     1 for c, p in zip(kept, probes)
                     if p and p["radius_ok"]
                     and (p["transit_range_m"] + p["work_range_m"] / max_share) <= c["range_budget"] + 1e-6
                     and (
                         p["transit_range_m"] / c["planning_speed"]
-                        + (p["work_range_m"] / max_share) / (req_ws or c["planning_speed"])
+                        + (p["work_range_m"] / max_share) / _candidate_work_speed(prepared, c)
                     ) <= c["time_budget"] + 1e-6
                 )
                 share_plausible = shared_ok >= 2
@@ -786,7 +810,7 @@ def costs(request):
         candidate = kept[0]
         uid = candidate["uav_id"]
         cand_alt = candidate.get("planning_alt", prepared["flight_alt"])
-        cand_work_speed = prepared.get("requested_work_speed") or candidate["planning_speed"]
+        cand_work_speed = _candidate_work_speed(prepared, candidate)
         fov = candidate_fov_deg(candidate, prepared["jobs"][0].get("fov_deg") or 89.0)
         for job in prepared["jobs"]:
             is_cov = job_path_mode(job) == "coverage"
@@ -1004,7 +1028,7 @@ def build(request):
         speed = candidate["planning_speed"]
         cand_fov = candidate_fov_deg(candidate, prepared["jobs"][0].get("fov_deg") or 89.0)
         steps, transit_range, work_range, work_time = build_steps(
-            prepared, ordered, origin, altitude, timeout, work_speed=prepared.get("requested_work_speed") or speed,
+            prepared, ordered, origin, altitude, timeout, work_speed=_candidate_work_speed(prepared, candidate),
             include_metrics=request.get("step_metrics", False), candidate_fov=cand_fov, transit_speed=speed)
         distance = transit_range + work_range
         battery_after = candidate["battery"] * (1 - distance / candidate["flight_remain"])

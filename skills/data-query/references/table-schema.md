@@ -8,10 +8,10 @@
 |---|---|
 | `uav_model`、`uav_series` | 型号、系列 |
 | `max_endurance`、`hover_endurance` | 最大续航、悬停续航，单位 min；时间预算只用 `max_endurance`，悬停未进预算 |
-| `max_up_speed`、`max_down_speed` | 垂直速度，m/s；当前未进预算 |
-| `max_wind_speed`、`emi_resistance_level` | 抗风、抗电磁干扰；当前只查询，不判可行 |
+| `max_up_speed`、`max_down_speed` | 垂直速度，m/s；静态水平成本不计，任务图对区域任务按航高除以上升或下降速度预留起降时间 |
+| `max_wind_speed`、`emi_resistance_level` | 抗风、抗电磁干扰；单项查询不作可行性结论；完整任务显式 env 校验风速，prefer 可按抗干扰等级排序 |
 | `takeoff_mode`、`hover_accuracy`、`max_angular_velocity` | 起飞模式、悬停精度、最大角速度；当前只查询 |
-| `max_operating_temp`、`min_operating_temp`、`min_takeoff_landing_distance` | 温度限制、最小起降距离；当前只查询/未用，不判可行 |
+| `max_operating_temp`、`min_operating_temp`、`min_takeoff_landing_distance` | 完整任务显式 env 校验温度上下限；最小起降距离仅查询 |
 
 ## uav_status：状态记录补充
 

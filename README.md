@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-15 速度令牌 `"max"`、任务级参数提升、定性航高约定与 `prefer` 校验更新
+
+在 `uav_runtime` 编译器、任务图与几何核算链路中新增全速语义令牌 `"speed": "max"`（自动按所选机型 `max_speed` 解析，支持静态流水线、任务图与单段任务覆写），支持无歧义任务级 `flight_alt`/`speed`/`work_speed` 自动提升与非法数值/环境参数前置拦截，并在 `ir_resolver.py` 补齐 `prefer` 字段校验与 `emi_resistance_level` 等级映射；同步更新 `mission-planning`、`data-query`、`trajectory-generation` 共 6 份技能与参考文档（明确速度铁律、「高空」默认 `50 m` / 「低空」默认 `10 m`、起降时间预留、显式 `env` 校验及 `max(20%, return_reserve)` 电量预留口径），补齐 `test_planning_numbers.py` 与 `test_v15_mission_compiler.py` 回归测试。
+
+编号“改动／原因／影响”、全仓差异核对表与 106 项单测验证见 [本次同步说明](reviews/20261215-speed-altitude-and-prefer-rules.md)。
+
 ## 2026-12-10 原子技能组合链路规范、载荷查询防错与会话重定向路径指引
 
 针对 `nanobot` 会话路径隔离上线及非规划原子技能自由组合场景，补充 3 处轻量规则加固：`AGENTS.md` 明确 `write_file` 返回 `_sessions/...` 重定向路径时由 `--input-file` 直接复用、严禁 `ls`/`find` 探查；`skills/data-query/SKILL.md` 明确 `uav_resource` 无 `payload` 列、查载荷统一使用 `uav_status.payload_status LIKE '%...%'` 以兼顾组合载荷；`skills/mission-orchestration/SKILL.md` 固定真实机队分步分配测算链路 `prepare_candidates + query_location → resolve_jobs → planning_routes(costs) → allocate`，禁止跳过 `resolve_jobs` 手拼成本矩阵。

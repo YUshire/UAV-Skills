@@ -37,11 +37,13 @@ description: 总控任务规划与可行性评估入口：通过声明式编译�
 - `requested_capabilities`（可选数组，支持写顶层或单组内）：填入标准超界键（`"spiral_path"` 螺旋由外向内/由内向外、`"concentric_rings"` 由外向内或自圆心向外逐圈收缩扩张、`"entity_count_stop"`、`"streaming_progress"`、`"nofly_reroute"`、`"dynamic_obstacle_avoidance"`、`"periodic_schedule"`、`"wall_clock_total_timeout"`、`"search_timeout_exceeded"`）或任意未支持硬件/作业的中文名称（如 `"机载喊话器喊话"`、`"投掷灭火弹"`、`"布设通信线缆"`），工具自动隔离拦截。
 - `commonsense_issues`（可选数组，支持写顶层或单组内）：任务违背物理/地理常识时填入简要说明，工具自动隔离拦截。
 - `groups`（推荐，1 组或多组独立/共担机队）：每个组对象支持：
-  - `group_id`：如 `"G1"`；`required_drones`（默认 `1`，共担时填 `2..5`）；`collaboration_mode`（多机共担/网格/分片/分段/交替逐圈默认省略，系统自动采用非阻塞分片协同；仅明确要求“同时刻同步抵达”时填 `"parallel"`）；`ordered`（同机多步默认 `true`）；`return_to_home`（默认 `true` 返航降落——即使含中段/末段 `hover` 待命，只要最终返航也省略或填 `true`；仅明确要求最终原地悬停不返航才填 `false`）；`flight_alt`、`speed`、`work_speed`。
-  - `uav_filter`：`uav_ids`、`exclude_uavs`、`uav_series`（`"微型"`/`"小型"`/`"轻型"`）、`uav_model`（`"VTOL"`/`"MR"`）、`takeoff_mode`、`payload_all`（如 `["激光雷达","高清"]`）、`payload_any`、`where`（支持状态/资源字段任意过滤，如 `{"max_altitude":{"eq":500}}`、`{"max_endurance":{"min":91}}`、`{"cruise_speed":{"eq":10.6}}`、`{"max_wind_speed":{"eq":5}}`）、`prefer`（排序偏好如 `["max_endurance","dist_m"]`、`["battery_level"]`）。
+  - `group_id`：如 `"G1"`；`required_drones`（默认 `1`，共担时填 `2..5`）；`collaboration_mode`（多机共担/网格/分片/分段/交替逐圈默认省略，系统自动采用非阻塞分片协同；仅明确要求“同时刻同步抵达”时填 `"parallel"`）；`ordered`（同机多步默认 `true`）；`return_to_home`（默认 `true` 返航降落——即使含中段/末段 `hover` 待命，只要最终返航也省略或填 `true`；仅明确要求最终原地悬停不返航才填 `false`）；`flight_alt`（未指定时省略，默认 `min(50 m, max_altitude)`；**定性高度约定**：「高空」默认 `50` 米、「低空」默认 `10` 米（填 `"flight_alt": 10`）；用户给出明确数字航高含“保持 60/80 米盘旋”“中心上空高 60 米”“高 50 米”时以数字为准并**必填在对应组内**，勿写到顶层污染其他组，勿将水平偏移距离如“东南方向 80 米高 50 米”中的 80 米误作航高）；`speed` / `work_speed`（**速度铁律**：① 未指定速度时省略，默认沿用逐机巡航速度 `cruise_speed`；② 要求**全速/最大速度/最快速度/极速**时，直接在对应组或对应任务上填 `"speed": "max"`，工具自动按所选机型 `max_speed` 规划，**无需先调 `data-query`**，**严禁**省略 `speed` 或把 `where.cruise_speed` 选机值抄进 `speed`；③ 要求**慢速/低速/贴边慢速**时，必填低于巡航速度的 `"work_speed"`（如 `3`～`5` m/s，仅压低作业段速度、保持转场巡航速度，不可省略）；④ 同机多段速度不同时，如“先以 12 m/s 巡逻，后全速转场”，可在对应 `tasks[]` 元素上分别写 `"speed"` / `"work_speed"`）。
+  - 速度以 m/s 为单位，只填有限正数且不得超过所选机的 `max_speed`。省略 `speed` 时逐机用 `cruise_speed`，`work_speed` 仅覆盖作业段，转场仍用全局值或巡航值。指定全速应核对相应机型上限并填数值，慢速无约定数值时先澄清。各组独立继承顶层默认值。
+- `prefer` 排序使用真实字段名。抗干扰等级用 `emi_resistance_level`（high > medium > low），默认降序，`dist_m` 默认升序。按巡航速度选机与指定任务速度分别处理。
+- `uav_filter`：`uav_ids`、`exclude_uavs`、`uav_series`（`"微型"`/`"小型"`/`"轻型"`）、`uav_model`（`"VTOL"`/`"MR"`）、`takeoff_mode`、`payload_all`（如 `["激光雷达","高清"]`）、`payload_any`、`where`（支持状态/资源字段任意过滤，如 `{"max_altitude":{"eq":500}}`、`{"max_endurance":{"min":91}}`、`{"cruise_speed":{"eq":10.6}}`、`{"max_wind_speed":{"eq":5}}`）、`prefer`（排序偏好如 `["max_endurance","dist_m"]`、`["battery_level"]`）。
   - `tasks`（组内按先后顺序的任务数组）：
     - `action`：区域动作 `"search"` / `"patrol"`；接口动作 `"transit"`、`"report"`、`"hover"` / `"wait"`、`"scan"`（对象放 `target`/`targets`，未指定激光雷达则不加 `payload`）、`"photo"`、`"record_start"`、`"record_stop"`、`"set_mode"`、`"track"`、`"observe"`、`"return"`、`"land"`。
-    - 地点与几何：`place`（登记地名或别名）、`offset`（`{"direction":"正东|西南|...","distance_m":56}`；偏移新区域若缺尺寸则留空交工具反问）、`center_lon`/`center_lat`、`shape`（`"circle"`/`"rectangle"`；指定形状缺尺寸则只填 `shape` 留空尺寸）、`radius`/`diameter`、`length`（东西向米）、`width`（南北向米）、`path_mode`（`"coverage"`/`"boundary"`）、`partition_mode`（`"auto"|"grid"|"perimeter"|"strip"|"sector"`）、`entry_side`（`"north"|"south"|"east"|"west"`）、`direction`（`"cw"|"ccw"`）、`laps`、`search_timeout`（搜索阶段限时，默认及上限由飞控配置动态决定，当前默认 1200 秒/20 分钟；若用户指定了搜索限时，**须如实传入数值交工具校验/拦截，严禁私自截断**；若限制含起降转场的整趟总时长则写 `wall_clock_total_timeout` 拦截）。
+    - 地点与几何：`place`（登记地名或别名）、`offset`（`{"direction":"正东|西南|...","distance_m":56}`；偏移新区域若缺尺寸则留空交工具反问）、`center_lon`/`center_lat`、`shape`（`"circle"`/`"rectangle"`；指定形状缺尺寸则只填 `shape` 留空尺寸）、`radius`/`diameter`、`length`（东西向米）、`width`（南北向米）、`path_mode`（`"coverage"`/`"boundary"`）、`partition_mode`（`"auto"|"grid"|"perimeter"|"strip"|"sector"`）、`entry_side`（`"north"|"south"|"east"|"west"`，用户指定“从东/南/西/北侧切入”时必填）、`direction`（`"cw"|"ccw"`，指定顺/逆时针时必填）、`laps`、`search_timeout`（搜索阶段限时，默认及上限由飞控配置动态决定，当前默认 1200 秒/20 分钟；若用户指定了搜索限时，**须如实传入数值交工具校验/拦截，严禁私自截断**；若限制含起降转场的整趟总时长则写 `wall_clock_total_timeout` 拦截）；单段特殊速度可直接写 `speed`（数值或 `"max"`）/ `work_speed`。
     - 目标：`targets`（如 `["移动的雷达车"]` 或对象数组，搜索任务必填）、`target`/`description`/`duration_s`/`mode`/`stop_condition`（接口动作参数）。
 
 ## 示例：多组独立机 + 相对偏移 + 巡逻/飞行/搜索（1 步完成）
@@ -50,7 +52,6 @@ description: 总控任务规划与可行性评估入口：通过声明式编译�
   "groups": [
     {
       "group_id": "G1",
-      "speed": 10.6,
       "uav_filter": {"uav_series": "小型", "where": {"cruise_speed": {"eq": 10.6}}},
       "tasks": [
         {"action": "patrol", "place": "桃园大园空军战备机场", "offset": {"direction": "东北", "distance_m": 65}, "shape": "circle", "radius": 26, "path_mode": "boundary", "laps": 3},
@@ -60,6 +61,7 @@ description: 总控任务规划与可行性评估入口：通过声明式编译�
     },
     {
       "group_id": "G2",
+      "speed": "max",
       "return_to_home": false,
       "uav_filter": {"uav_ids": ["UAV-391"]},
       "tasks": [
