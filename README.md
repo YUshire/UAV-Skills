@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-16 SFT/RM 打分提示词、客观审计与数据筛选管线同步
+
+在 `review/20261215-speed-altitude-and-prefer-rules`（`7d977fd`，与本地 `AGENTS.md`/`skills/`/`uav_runtime/`/`tests/` 零差异）基础上，同步最新评审提示词 [docs/score_prompt.md](docs/score_prompt.md) 与 `chat_with_bot/转换/` 下全部 SFT 转换、多文件 RM 批量打分、客观审计（`filter_sft_clean.py`）及发布筛选脚本（`export_sft_rl_release.py`、`build_sft_splits_and_mix.py`、`export_eval_summary_xlsx.py` 等），并在 `.gitignore` 忽略 `chat_with_bot/转换/data/` 与 `*.xlsx`。
+
+编号“改动／原因／影响”、全仓差异核对表与自检记录见 [本次同步说明](reviews/20261216-sft-reward-pipeline.md)。
+
 ## 2026-12-15 速度令牌 `"max"`、任务级参数提升、定性航高约定与 `prefer` 校验更新
 
 在 `uav_runtime` 编译器、任务图与几何核算链路中新增全速语义令牌 `"speed": "max"`（自动按所选机型 `max_speed` 解析，支持静态流水线、任务图与单段任务覆写），支持无歧义任务级 `flight_alt`/`speed`/`work_speed` 自动提升与非法数值/环境参数前置拦截，并在 `ir_resolver.py` 补齐 `prefer` 字段校验与 `emi_resistance_level` 等级映射；同步更新 `mission-planning`、`data-query`、`trajectory-generation` 共 6 份技能与参考文档（明确速度铁律、「高空」默认 `50 m` / 「低空」默认 `10 m`、起降时间预留、显式 `env` 校验及 `max(20%, return_reserve)` 电量预留口径），补齐 `test_planning_numbers.py` 与 `test_v15_mission_compiler.py` 回归测试。
