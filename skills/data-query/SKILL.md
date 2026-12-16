@@ -31,7 +31,7 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/data-query/scripts/query_
   --sql "SELECT uav_id,mission_status,longitude,latitude,battery_level,health_score,payload_status,flight_remain,fov FROM uav_status WHERE uav_id IN ('UAV-073','UAV-258')"
 ```
 
-- `--sql` 仅允许单条 `SELECT` / `WITH … SELECT`（外层双引号、内层单引号），每个脚本只能查自己的表。`uav_status` **没有 `alias` 和 `max_flight_radius`**。
+- `--sql` 仅允许单条 `SELECT` / `WITH … SELECT`（外层双引号、内层单引号），每个脚本只能查自己的表。`uav_status` **没有 `alias` 和 `max_flight_radius`**；`uav_resource` **没有 `payload`**，查红外/高清/激光雷达等载荷统一用 `uav_status.payload_status LIKE '%红外%'`（兼顾 `高清+红外` 组合载荷）。
 - 禁止 `PRAGMA`/`sqlite_master` 枚举，禁止写入，禁止用宽泛 `LIKE`+`LIMIT` 决定地点或拿 `LIMIT` 样本冒充全机队。
 - 地点多命中先结合地域/上下文收窄，仍有多个才列出询问；简称未命中再结合地域定向查；“默认位置”查 `alias LIKE '%默认位置%'`。
 - **同机多条件与硬冲突先查交集**：同一架机需同时满足多段筛选条件（如“续航最长”叠加“电量充足的小型机”，或“VTOL机型”叠加“轻型机”，或显式抗风/升限/高空探测要求）时，必须先查库核验是否存在同时满足的交集机型；**一旦核验交集为空、明确存在物理性能硬冲突（如升限/抗风自相矛盾、系列最高升限低于所需航高、高空侦察/巡逻航高超出 `max_sensor_range_m` 有效探测上限）或周边 `prepare_candidates(reachable_lb=true)` 无满足条件的候选机，立即按模板 B 直接拦截反问、严禁换机生成备选或输出动作 JSON**（仅当任务参数物理合法且仅某点名机号非空闲/低电/超半径时，才可查 1 次周边合法替代机），严禁反复翻全表、争论字段定义或逐架换机号写 JSON 试跑。

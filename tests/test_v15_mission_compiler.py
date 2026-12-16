@@ -647,6 +647,61 @@ class TestV2MissionCompiler(unittest.TestCase):
             self.assertEqual(r_dyn_over["issues"][0]["code"], "search_timeout_exceeded")
             self.assertIn("1800", r_dyn_over["issues"][0]["reason"])
 
+    def test_fullspeed_max_token_and_task_level_params(self):
+        from uav_runtime.ir_resolver import load_full_fleet
+        fleet = {r["uav_id"]: r for r in load_full_fleet()}
+
+        # 1. Unselected VTOL + speed="max" + task-level hover flight_alt=60
+        r1 = self._track(compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "speed": "max",
+                "uav_filter": {"uav_model": "VTOL"},
+                "tasks": [
+                    {"action": "transit", "place": "台南安平海军雷达站"},
+                    {"action": "hover", "flight_alt": 60, "duration_s": 120},
+                ],
+            }]
+        }))
+        self.assertEqual(r1["status"], "OK")
+        self.assertTrue(r1["validated"])
+        asg1 = r1["summary"]["scenarios"][0]["assignments"][0]
+        self.assertAlmostEqual(asg1["speed"], float(fleet[asg1["uav_id"]]["max_speed"]), places=2)
+        self.assertAlmostEqual(asg1["flight_alt"], 60.0, places=2)
+
+        # 2. Mixed per-task speeds: patrol at 12 m/s, then fullspeed transit
+        r2 = self._track(compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "uav_filter": {"uav_series": "小型", "where": {"cruise_speed": {"min": 11}, "max_wind_speed": {"min": 15}}},
+                "tasks": [
+                    {"action": "patrol", "place": "桃园海湖地下弹药总库", "offset": {"direction": "东南", "distance_m": 86}, "shape": "rectangle", "length": 77, "width": 86, "path_mode": "coverage", "speed": 12},
+                    {"action": "transit", "place": "桃园观音野战防御阵地", "offset": {"direction": "正西", "distance_m": 94}, "speed": "max"},
+                    {"action": "hover", "duration_s": 60},
+                ],
+            }]
+        }))
+        self.assertEqual(r2["status"], "OK")
+        self.assertTrue(r2["validated"])
+        art = json.loads(Path(r2["artifact_file"]).read_text(encoding="utf-8"))
+        synth = art["data"]["scenarios"][0]["synthesized_actions"]
+        uid2 = next(iter(synth))
+        spds2 = [a["params"].get("speed") for a in synth[uid2]["actions"] if a["params"].get("speed") is not None]
+        self.assertIn(12.0, spds2)
+        self.assertTrue(any(abs(s - float(fleet[uid2]["max_speed"])) < 0.02 for s in spds2), spds2)
+
+        # 3. Pure static pipeline with speed="max"
+        r3 = self._track(compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "speed": "max",
+                "uav_filter": {"uav_ids": ["UAV-129"]},
+                "tasks": [{"action": "patrol", "place": "金门金宁野战防御阵地", "shape": "circle", "radius": 30, "path_mode": "boundary", "laps": 1}],
+            }]
+        }))
+        self.assertEqual(r3["status"], "OK")
+        self.assertAlmostEqual(r3["summary"]["participants"][0]["speed"], float(fleet["UAV-129"]["max_speed"]), places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

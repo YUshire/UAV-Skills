@@ -9,6 +9,7 @@ description: 【纯数值分配咨询】负责：独立多机/多区分配求解
 uav_runtime/.venv/bin/python uav_runtime/run.py skills/mission-orchestration/scripts/allocate.py --input-file artifacts/requests/<唯一名>.json
 ```
 （也支持 `--input '<JSON>'`，互斥；大矩阵优先通过 `{"ref":"<artifact_file>","select":"/data/..."}` 引用。）
+- 从地名与真实机队做分步分配测算（非完整规划）时，固定串联 `prepare_candidates` + `query_location` → `resolve_jobs` → `planning_routes(costs)` → `allocate`，禁止跳过 `resolve_jobs` 手拼区域或成本矩阵。
 
 ## 输入契约
 - `candidates`（1..64 项）：`uav_id`、正数 `range_budget`(m)、`time_budget`(s)、可选 `planning_speed`(m/s)。

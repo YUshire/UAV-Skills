@@ -23,7 +23,7 @@
 
 ## 输入 Schema 速查（一次写对，禁止试错）
 
-顶层字段：`nodes`（必填，1..64）、`edges`（最多 256）、可选 `flight_alt`（未指定时省略，默认 `min(50 m, max_altitude)`，须 `> 0.3`）、`speed`（全局速度）、`work_speed`（仅作业段速度，转场仍按巡航速度；如“贴边慢速”用 `work_speed` 而非压低全局 `speed`）、`search_timeout`（默认 1200）、`return_to_home`（布尔值：**默认 `true`，未指定是否返航时省略；仅全部任务均须原地悬停/待命/不返航时设 `false`；同一任务图内同时存在“返航组”与“原地待命组”时直接省略顶层 `return_to_home`，仅给待命机末节点加 `hover`，规划器自动区分单程悬停与往返返航，禁止拆成多份图文件**）、`uav_ids`、`exclude_uavs`、`payload`、`constraints`、`solver_options`、`max_duration_s`、`observed_events`、`runtime_bindings`。**3–5 机无条件分支独立多组优先合并写入同一份任务图 JSON 一次完成（已支持单机 `return` 中段重置与每节点独立 `uav_id`）；仅当存在多个不同区域的独立任务组且超过 1 组含条件分支时，才按组拆成独立任务图并行规划——【铁律】同一区域的 2–5 机共担/分段/分片/网格包干/圆边排查任务（哪怕含 `found` 事件出边），严禁手拆成 N 份单机图，必须写成 1 个共享节点 + `required_drones: N`！**
+顶层字段：`nodes`（必填，1..64）、`edges`（最多 256）、可选 `flight_alt`（未指定时省略，默认 `min(50 m, max_altitude)`，「高空」默认 `50 m`、「低空」默认 `10 m`，须 `> 0.3`）、`speed`（全局速度，数值或 `"max"` 按逐机 `max_speed` 全速；未指定时省略用巡航速）、`work_speed`（仅作业段速度，转场仍按巡航速度；如“贴边慢速”用 `work_speed` 而非压低全局 `speed`）、`search_timeout`（默认 1200）、`return_to_home`（布尔值：**默认 `true`，未指定是否返航时省略；仅全部任务均须原地悬停/待命/不返航时设 `false`；同一任务图内同时存在“返航组”与“原地待命组”时直接省略顶层 `return_to_home`，仅给待命机末节点加 `hover`，规划器自动区分单程悬停与往返返航，禁止拆成多份图文件**）、`uav_ids`、`exclude_uavs`、`payload`、`constraints`、`solver_options`、`max_duration_s`、`observed_events`、`runtime_bindings`。**3–5 机无条件分支独立多组优先合并写入同一份任务图 JSON 一次完成（已支持单机 `return` 中段重置与每节点独立 `uav_id`）；仅当存在多个不同区域的独立任务组且超过 1 组含条件分支时，才按组拆成独立任务图并行规划——【铁律】同一区域的 2–5 机共担/分段/分片/网格包干/圆边排查任务（哪怕含 `found` 事件出边），严禁手拆成 N 份单机图，必须写成 1 个共享节点 + `required_drones: N`！**
 
 - **`constraints` 精确类型（严禁写错）**：
   - `fixed_assignments`：`{"节点id": "UAV-XXX"}`（单机固定字典）

@@ -54,14 +54,25 @@ def validate(request):
     # geometry remains permissive; this mission entry enforces its actual floor.
     if altitude <= 0.3:
         _invalid("任务航高须大于0.3米；上限由参与机型升限决定")
-    for key in ("speed", "work_speed", "search_timeout", "max_duration_s"):
+    for key in ("speed", "work_speed"):
+        if key in request and request[key] is not None:
+            val = request[key]
+            if not (isinstance(val, str) and val.strip().lower() in ("max", "max_speed", "full", "full_speed")):
+                finite(val, key, True)
+    for key in ("search_timeout", "max_duration_s"):
         if key in request:
             finite(request[key], key, True)
     nodes, indexed = [], {}
     for item in raw:
         require(item, "node", dict)
-        if set(item) - {"id", "action", "uav_id", "job", "params", "join", "actor_mode"}:
-            _invalid("节点含不支持的字段", fields=sorted(set(item) - {"id", "action", "uav_id", "job", "params", "join", "actor_mode"}))
+        allowed_node_keys = {"id", "action", "uav_id", "job", "params", "join", "actor_mode", "speed", "work_speed"}
+        if set(item) - allowed_node_keys:
+            _invalid("节点含不支持的字段", fields=sorted(set(item) - allowed_node_keys))
+        for skey in ("speed", "work_speed"):
+            if item.get(skey) is not None:
+                sval = item[skey]
+                if not (isinstance(sval, str) and sval.strip().lower() in ("max", "max_speed", "full", "full_speed")):
+                    finite(sval, f"node.{skey}", True)
         node = deepcopy(item)
         nid = required(node, "id")
         if not isinstance(nid, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", nid) or nid in indexed:

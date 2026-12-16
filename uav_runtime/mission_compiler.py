@@ -17,6 +17,7 @@ from .atomic.common import (
     AtomicError,
     checked_input_path,
     digest,
+    finite,
     load_json,
     publish_artifact,
 )
@@ -47,6 +48,25 @@ from .seven_geometry import compute as geometry_compute
 from .seven_inputs import prepare_candidates, resolve_jobs
 
 _STATIC_ACTIONS = {"search", "patrol"}
+_MOTION_ACTIONS = {"search", "patrol", "transit", "return"}
+_MAX_SPEED_TOKENS = frozenset({"max", "max_speed", "full", "full_speed"})
+
+
+def _normalize_speed_spec(val: Any, field_name: str) -> float | str | None:
+    if val is None:
+        return None
+    if isinstance(val, str) and val.strip().lower() in _MAX_SPEED_TOKENS:
+        return "max"
+    return finite(val, field_name, True)
+
+
+def _extract_speed_with_mode(obj: dict[str, Any]) -> Any:
+    if obj.get("speed") is not None:
+        return obj["speed"]
+    sm = obj.get("speed_mode")
+    if isinstance(sm, str) and sm.strip().lower() in _MAX_SPEED_TOKENS:
+        return "max"
+    return None
 
 
 def _load_assemble_module():
@@ -78,7 +98,7 @@ def _normalize_ir_to_groups(ir: dict[str, Any]) -> tuple[str, list[dict[str, Any
             "ordered": ir.get("ordered"),
             "return_to_home": ir.get("return_to_home"),
             "flight_alt": ir.get("flight_alt"),
-            "speed": ir.get("speed"),
+            "speed": _extract_speed_with_mode(ir),
             "work_speed": ir.get("work_speed"),
             "search_timeout": ir.get("search_timeout"),
             "tasks": ir["tasks"],
@@ -104,6 +124,31 @@ def _normalize_ir_to_groups(ir: dict[str, Any]) -> tuple[str, list[dict[str, Any
             uf = deepcopy(ir["uav_filter"])
         if uf.get("uav_ids"):
             uf["uav_ids"] = [normalize_uav_id(x) for x in uf["uav_ids"]]
+        tasks_copy = deepcopy(tasks)
+        g_alt = g.get("flight_alt") if g.get("flight_alt") is not None else ir.get("flight_alt")
+        g_spd = _extract_speed_with_mode(g)
+        if g_spd is None:
+            g_spd = _extract_speed_with_mode(ir)
+        g_wspd = g.get("work_speed") if g.get("work_speed") is not None else ir.get("work_speed")
+
+        # Lift unambiguous task-level speed_mode/flight_alt/work_speed/speed so models putting them on tasks are not silently ignored.
+        for t in tasks_copy:
+            if isinstance(t, dict) and t.get("speed") is None and _extract_speed_with_mode(t) == "max":
+                t["speed"] = "max"
+        if g_alt is None:
+            task_alts = [t["flight_alt"] for t in tasks_copy if isinstance(t, dict) and t.get("flight_alt") is not None]
+            if task_alts and len({float(a) for a in task_alts if isinstance(a, (int, float))}) == 1 and len(task_alts) == sum(1 for a in task_alts if isinstance(a, (int, float))):
+                g_alt = task_alts[0]
+        if g_wspd is None:
+            task_wspds = [t["work_speed"] for t in tasks_copy if isinstance(t, dict) and t.get("work_speed") is not None]
+            if task_wspds and len(set(task_wspds)) == 1:
+                g_wspd = task_wspds[0]
+        if g_spd is None:
+            motion_tasks = [t for t in tasks_copy if isinstance(t, dict) and (t.get("action") or t.get("task_type") or "search") in _MOTION_ACTIONS]
+            task_spds = [t["speed"] for t in motion_tasks if t.get("speed") is not None]
+            if task_spds and len(task_spds) == len(motion_tasks) and len(set(task_spds)) == 1:
+                g_spd = task_spds[0]
+
         groups.append({
             "group_id": gid,
             "uav_filter": uf,
@@ -111,11 +156,11 @@ def _normalize_ir_to_groups(ir: dict[str, Any]) -> tuple[str, list[dict[str, Any
             "collaboration_mode": g.get("collaboration_mode"),
             "ordered": g.get("ordered"),
             "return_to_home": g["return_to_home"] if "return_to_home" in g else ir.get("return_to_home"),
-            "flight_alt": g.get("flight_alt") if g.get("flight_alt") is not None else ir.get("flight_alt"),
-            "speed": g.get("speed") if g.get("speed") is not None else ir.get("speed"),
-            "work_speed": g.get("work_speed") if g.get("work_speed") is not None else ir.get("work_speed"),
+            "flight_alt": g_alt,
+            "speed": g_spd,
+            "work_speed": g_wspd,
             "search_timeout": g.get("search_timeout") if g.get("search_timeout") is not None else ir.get("search_timeout"),
-            "tasks": deepcopy(tasks),
+            "tasks": tasks_copy,
         })
     return "groups", groups
 
@@ -183,9 +228,9 @@ def _run_static_pipeline_for_group(
     if group.get("return_to_home") is not None:
         cost_req["return_to_home"] = bool(group["return_to_home"])
     if group.get("speed") is not None:
-        cost_req["speed"] = float(group["speed"])
+        cost_req["speed"] = "max" if group["speed"] == "max" else float(group["speed"])
     if group.get("work_speed") is not None:
-        cost_req["work_speed"] = float(group["work_speed"])
+        cost_req["work_speed"] = "max" if group["work_speed"] == "max" else float(group["work_speed"])
     costs_res = geometry_compute(cost_req)
 
     constraints = deepcopy(costs_res["constraints"])
@@ -263,6 +308,8 @@ def _compile_groups_to_graph(
                 and (raw_tasks[idx_t + 1].get("action") or raw_tasks[idx_t + 1].get("task_type") or "search") in _STATIC_ACTIONS
                 and _same_task_location(t, raw_tasks[idx_t + 1])
             ):
+                if t.get("speed") is not None and raw_tasks[idx_t + 1].get("speed") is None:
+                    raw_tasks[idx_t + 1] = {**raw_tasks[idx_t + 1], "speed": t["speed"]}
                 continue
             cleaned_tasks.append(t)
 
@@ -299,6 +346,10 @@ def _compile_groups_to_graph(
                     node["params"] = params
             if action in _STATIC_ACTIONS and task.get("targets"):
                 node["params"] = {"targets": task["targets"]}
+            if task.get("speed") is not None:
+                node["speed"] = task["speed"]
+            if task.get("work_speed") is not None:
+                node["work_speed"] = task["work_speed"]
             nodes.append(node)
             if prev_nid is not None:
                 edges.append({"from": prev_nid, "to": nid, "on": task.get("on") or "completed"})
@@ -465,6 +516,43 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
         }
 
     ir_kind, groups = _normalize_ir_to_groups(ir_work)
+    # Validate effective group/task/node speed & numeric values before fleet comparisons and graph merging.
+    if ir_kind == "graph":
+        if ir_work.get("speed") is None and _extract_speed_with_mode(ir_work) == "max":
+            ir_work["speed"] = "max"
+        ir_work.pop("speed_mode", None)
+        for node in ir_work.get("nodes") or []:
+            if isinstance(node, dict):
+                if node.get("speed") is None and _extract_speed_with_mode(node) == "max":
+                    node["speed"] = "max"
+                node.pop("speed_mode", None)
+                for skey in ("speed", "work_speed"):
+                    if node.get(skey) is not None:
+                        node[skey] = _normalize_speed_spec(node[skey], f"node.{skey}")
+    for params in groups or [ir_work]:
+        prefix = params.get("group_id", "mission")
+        for key in ("speed", "work_speed"):
+            if params.get(key) is not None:
+                params[key] = _normalize_speed_spec(params[key], f"{prefix}.{key}")
+        for key in ("flight_alt", "search_timeout"):
+            if params.get(key) is not None:
+                finite(params[key], f"{prefix}.{key}", True)
+        for task in params.get("tasks") or []:
+            if isinstance(task, dict):
+                for key in ("speed", "work_speed"):
+                    if task.get(key) is not None:
+                        task[key] = _normalize_speed_spec(task[key], f"{prefix}.task.{key}")
+                if task.get("flight_alt") is not None:
+                    finite(task["flight_alt"], f"{prefix}.task.flight_alt", True)
+    env = ir_work.get("env")
+    if env is not None:
+        if not isinstance(env, dict):
+            raise AtomicError("INVALID_ARGUMENT", "env 须为对象")
+        for key in ("wind_speed_mps", "temperature_c"):
+            if env.get(key) is not None:
+                finite(env[key], f"env.{key}")
+        if (env.get("wind_speed_mps") or 0) < 0:
+            raise AtomicError("INVALID_ARGUMENT", "wind_speed_mps 不能为负数")
     blocked_notes: list[dict[str, str]] = []
     if ir_kind == "groups" and groups is not None:
         kept_groups = []
@@ -582,13 +670,15 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
                 elif tk.get("place") and tk["place"] in used_places:
                     group_centers.append(_place_center_coords(used_places[tk["place"]]))
 
+            num_spds = [s for s in (g.get("speed"), *(t.get("speed") for t in g["tasks"])) if isinstance(s, (int, float))]
+            num_wspds = [s for s in (g.get("work_speed"), *(t.get("work_speed") for t in g["tasks"])) if isinstance(s, (int, float))]
             cands, diag = _filter_candidates_for_group(
                 fleet,
                 g.get("uav_filter") or {},
                 env,
                 g.get("flight_alt"),
-                g.get("speed"),
-                g.get("work_speed"),
+                max(num_spds) if num_spds else g.get("speed"),
+                max(num_wspds) if num_wspds else g.get("work_speed"),
                 group_centers,
                 top_excl,
             )
@@ -644,7 +734,12 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
                 }
 
         # Stage 4: Route to Static Pipeline Engine vs Task Graph Engine
-        pure_static = all(
+        has_task_speed_override = any(
+            (t.get("speed") is not None and t.get("speed") != g.get("speed"))
+            or (t.get("work_speed") is not None and t.get("work_speed") != g.get("work_speed"))
+            for g in groups for t in g["tasks"]
+        )
+        pure_static = (not has_task_speed_override) and all(
             (t.get("action") or t.get("task_type") or "search") in _STATIC_ACTIONS and t.get("on") in (None, "completed")
             for g in groups for t in g["tasks"]
         )
@@ -787,11 +882,12 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
             )
 
         # Stage 4B: Compile multi-group / interface / hybrid tasks into Task Graph
-        tg_req = _compile_groups_to_graph(groups, group_uavs, ir_work)
-        # If multiple independent groups have different speeds or flight_alts, solve independently and combine scenarios cleanly
-        distinct_speeds = {g.get("speed") for g in groups if g.get("speed") is not None}
-        distinct_alts = {g.get("flight_alt") for g in groups if g.get("flight_alt") is not None}
-        if len(groups) > 1 and (len(distinct_speeds) > 1 or len(distinct_alts) > 1):
+        # Omission inherits the group's default, never another group's override.
+        settings = {tuple(g.get(k) for k in ("speed", "work_speed", "flight_alt", "search_timeout"))
+                    for g in groups}
+        if len(settings) > 1:
+            if any_explicit_overlap:
+                raise AtomicError("INVALID_ARGUMENT", "同机跨组参数不同，请明确各组独立机号或统一参数")
             pool_map = {gid: pool for gid, pool, _ in group_pools}
             used_final: set[str] = set()
             combined_assignments = []
@@ -882,6 +978,7 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
             }
             tg_raw = {"status": "OK", "planning_status": pstatus, "groups": [g["group_id"] for g in groups], "scenarios": [{"scenario_id": "B1", "synthesized_actions": combined_synth}]}
         else:
+            tg_req = _compile_groups_to_graph(groups, group_uavs, ir_work)
             tg_raw = graph_compute(tg_req)
             tg_sum = tg_raw.pop("_summary", {})
             # If parallel sync waiting bound caused infeasibility on a multi-UAV shared group,

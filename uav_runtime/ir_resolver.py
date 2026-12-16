@@ -392,7 +392,10 @@ def filter_candidates_for_group(
                 reasons.append(msg)
         max_spd = row.get("max_speed")
         for _req_s_name, req_s in (("speed", speed), ("work_speed", work_speed)):
-            if req_s is not None and isinstance(max_spd, (int, float)) and req_s > float(max_spd) + 1e-6:
+            if isinstance(req_s, str) and req_s.strip().lower() in ("max", "max_speed", "full", "full_speed"):
+                if not isinstance(max_spd, (int, float)) or float(max_spd) <= 0:
+                    reasons.append("缺少有效的最大速度(max_speed)记录")
+            elif req_s is not None and isinstance(max_spd, (int, float)) and float(req_s) > float(max_spd) + 1e-6:
                 reasons.append(f"请求速度{req_s}m/s超过最大速度{max_spd}m/s")
         if wind_mps is not None:
             mw = row.get("max_wind_speed")
@@ -463,6 +466,8 @@ def sort_candidates_by_prefer(candidates: list[dict[str, Any]], prefer: Any, has
     specs: list[tuple[str, bool]] = []
     if isinstance(prefer, str):
         prefer = [prefer]
+    if prefer is not None and not isinstance(prefer, list):
+        raise AtomicError("INVALID_ARGUMENT", "prefer 须为排序字段或字段数组")
     if isinstance(prefer, list):
         for p in prefer:
             if isinstance(p, str):
@@ -477,13 +482,32 @@ def sort_candidates_by_prefer(candidates: list[dict[str, Any]], prefer: Any, has
             elif isinstance(p, dict) and p.get("field"):
                 field = str(p["field"])
                 order = str(p.get("order") or ("asc" if field == "dist_m" else "desc")).lower()
+                if order not in ("asc", "desc"):
+                    raise AtomicError("INVALID_ARGUMENT", "prefer.order 须为 asc 或 desc")
                 specs.append((field, order != "asc"))
+            else:
+                raise AtomicError("INVALID_ARGUMENT", "prefer 缺少有效字段")
+
+    def value(row, field):
+        val = row.get("_dist_m") if field == "dist_m" else row.get(field)
+        if field == "emi_resistance_level" and isinstance(val, str):
+            return {"low": 1, "medium": 2, "high": 3}.get(val.strip().lower())
+        return val
+
+    if specs and candidates:
+        valid = {"dist_m"} if has_center else set()
+        for row in candidates:
+            valid.update(k for k, v in row.items() if not k.startswith("_")
+                         and type(value(row, k)) in (int, float))
+        for field, _ in specs:
+            if field not in valid:
+                raise AtomicError("INVALID_ARGUMENT", f"prefer 无法按 {field} 排序，可选字段为 {', '.join(sorted(valid))}")
 
     def key_fn(row: dict[str, Any]):
         primary = (not row.get("_reachable_lb", True)) if has_center else False
         pref_vals = []
         for field, desc in specs:
-            val = row.get("_dist_m") if field == "dist_m" else row.get(field)
+            val = value(row, field)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 pref_vals.append(-float(val) if desc else float(val))
             else:

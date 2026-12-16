@@ -32,5 +32,5 @@ uav_runtime/.venv/bin/python uav_runtime/run.py skills/trajectory-generation/scr
   "search_timeout": 1200
 }
 ```
-- 仅 `search_timeout` 可在 `build` 覆盖，其余参数沿用 `cost_estimate`。多机按编号间隔 0.3m 自动错高并核对机型升限；最终分区须满足航程/时间预算且剩余电量 >20%。
+- 仅 `search_timeout` 可在 `build` 覆盖，其余参数沿用 `cost_estimate`。多机按编号间隔 0.3m 自动错高并核对机型升限；最终分区须满足航程/时间预算且剩余电量不低于有效预留（max(20%, return_reserve)）。
 - 返回 `summary` 含 `task_key`、`assignments`、`unused`、`budget_scope`（仅水平估算，不含起降/搜索超时上界/跟踪占用，`whole_mission_budget_complete=false`、`map_used=false`）。
