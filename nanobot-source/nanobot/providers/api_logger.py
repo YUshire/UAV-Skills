@@ -23,7 +23,7 @@ _GENERATION_KEYS = (
     "max_tokens", "temperature", "reasoning_effort", "top_p", "top_k",
     "min_p", "presence_penalty", "repetition_penalty", "thinking_budget",
 )
-_WIRE_KEYS = (*_GENERATION_KEYS, "max_completion_tokens", "enable_thinking", "tool_choice", "model")
+_WIRE_KEYS = (*_GENERATION_KEYS, "max_completion_tokens", "enable_thinking", "chat_template_kwargs", "tool_choice", "model")
 
 
 def record_wire_parameters(parameters):

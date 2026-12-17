@@ -13,6 +13,7 @@ from nanobot.nanobot import _make_provider
 from nanobot.providers import api_logger
 from nanobot.providers.base import GenerationSettings
 from nanobot.providers.openai_compat_provider import OpenAICompatProvider
+from nanobot.providers.registry import find_by_name
 
 
 def response():
@@ -117,6 +118,42 @@ class GenerationBudgetTests(unittest.IsolatedAsyncioTestCase):
         with patch("nanobot.providers.openai_compat_provider.AsyncOpenAI"):
             provider = _make_provider(config)
         self.assertEqual(provider.generation.thinking_budget, 2048)
+
+    async def test_vllm_nonstandard_reasoning_effort_routes_to_chat_template_kwargs(self):
+        api_logger.install_api_logger(str(self.path), "w")
+        for effort in ("xhigh", "Max"):
+            with patch("nanobot.providers.openai_compat_provider.AsyncOpenAI"):
+                provider = OpenAICompatProvider(default_model="test-model", spec=find_by_name("vllm"))
+            provider._client.chat.completions.create = AsyncMock(return_value=response())
+            await provider.chat_with_retry(messages=[], reasoning_effort=effort)
+            sent = provider._client.chat.completions.create.call_args.kwargs
+            self.assertNotIn("reasoning_effort", sent)
+            self.assertEqual(
+                sent["extra_body"]["chat_template_kwargs"],
+                {"reasoning_effort": effort.lower()},
+            )
+
+        with patch("nanobot.providers.openai_compat_provider.AsyncOpenAI"):
+            vllm_low = OpenAICompatProvider(default_model="test-model", spec=find_by_name("vllm"))
+        vllm_low._client.chat.completions.create = AsyncMock(return_value=response())
+        await vllm_low.chat_with_retry(messages=[], reasoning_effort="low")
+        sent_low = vllm_low._client.chat.completions.create.call_args.kwargs
+        self.assertEqual(sent_low["reasoning_effort"], "low")
+        self.assertNotIn("chat_template_kwargs", sent_low.get("extra_body", {}))
+
+        with patch("nanobot.providers.openai_compat_provider.AsyncOpenAI"):
+            ds_xhigh = OpenAICompatProvider(default_model="deepseek-chat", spec=find_by_name("deepseek"))
+        ds_xhigh._client.chat.completions.create = AsyncMock(return_value=response())
+        await ds_xhigh.chat_with_retry(messages=[], reasoning_effort="xhigh")
+        sent_ds = ds_xhigh._client.chat.completions.create.call_args.kwargs
+        self.assertEqual(sent_ds["reasoning_effort"], "xhigh")
+        self.assertNotIn("chat_template_kwargs", sent_ds.get("extra_body", {}))
+
+        records = [json.loads(line) for line in self.path.read_text().splitlines()]
+        self.assertEqual(
+            records[0]["request"]["wire_parameters"]["extra_body"]["chat_template_kwargs"],
+            {"reasoning_effort": "xhigh"},
+        )
 
 
 if __name__ == "__main__":

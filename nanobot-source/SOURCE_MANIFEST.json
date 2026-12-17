@@ -82,12 +82,12 @@
     "nanobot/nanobot.py": "7b690897f3a38c5793f9ee287a591baf430ea5be47a567a9a72dccd400eb4026",
     "nanobot/providers/__init__.py": "f23f8e8841afbd963cb1ae10b2dd054c74340c464fd1936815e9b39d44883906",
     "nanobot/providers/anthropic_provider.py": "898477f2972deb64b011b5d480a27c087898af41d4f5ce1365edcb975ea5e131",
-    "nanobot/providers/api_logger.py": "41afa29c5c8d6a57e6c2d72d0d275c14e1a067a1dd018a200f8aec3e46e0ae4d",
+    "nanobot/providers/api_logger.py": "ee17dc80357af0d94f3277a2debca1a2887924adb01b82977c45ba011e50830d",
     "nanobot/providers/azure_openai_provider.py": "6c73d70948a375f9cd0748654dfe7f9dd0b8b6d05b14d2c25e4b3a1ceb074c9f",
     "nanobot/providers/base.py": "6203f0978c44c4ac9a5d947ddb4bb12e73d41a6b6ed0201260496b3f2525e63c",
     "nanobot/providers/github_copilot_provider.py": "828344d19f0be4cffbdb277ce1a7c325799a2c92e19a7dbb2c12ce37c6fc0792",
     "nanobot/providers/openai_codex_provider.py": "ec55b6095da819be60eff812fd6a6a73de4a4480c5b9a2cda4c1c78b740163d6",
-    "nanobot/providers/openai_compat_provider.py": "692d1a1c8c6f0f779d768df74afa50f07706ca6426a4d0698dc578136925ad89",
+    "nanobot/providers/openai_compat_provider.py": "4a774654cc1ca07d083be4507689ec1d1d845027390ba8f9c85d9e3cd6f0840a",
     "nanobot/providers/openai_responses/__init__.py": "52c2d4b7b6cf158e0ffe570eee9a643ab0eda734346aae72b760e39c3a60e080",
     "nanobot/providers/openai_responses/converters.py": "fef768e06cf7dece54b0a4cb44c6fc4df5dafdefbb1f5f0678c222255c1e7908",
     "nanobot/providers/openai_responses/parsing.py": "e5847ceabde4de05b1d539be714a850992b9cd17eac745d714c23702f04276da",
@@ -130,7 +130,7 @@
     "nanobot/web/__init__.py": "3acd07fe49ab4b47ba70257778e7c9684c1e54571bceae4442386039fe591a09",
     "pyproject.toml": "140bf2b27c7cc50e22acaa47b09a0f291898827c81554c9787265a0397393aea",
     "tests/agent/test_runner.py": "66ee8bff2f28fe023837c9c2689c401a7ff2e262c0847c29660c2582957d4228",
-    "tests/providers/test_generation_budget_logging.py": "9a04d2b8c76f8cc038c85055f88c4e97316e4bb8d51fd0ace16f0bb5ccbed7c8",
+    "tests/providers/test_generation_budget_logging.py": "4e4cdb5b2f2057cd6d0a4bf913b2d90c5254e493c717cdef6575f365d179ab14",
     "nanobot/agent/tools/tmp_remap.py": "fa2bc38f93e04f953e6bb56979de121d033c521a5a4d738316a03de929ed7d4a",
     "tests/tools/test_session_request_isolation.py": "c9bd248e574209df0eb16e7d8dc1092304856ae4c3faa997dcaad3ca733e34d8"
   },
@@ -334,7 +334,6 @@
     "nanobot/channels/matrix.py",
     "nanobot/channels/telegram.py",
     "nanobot/command/builtin.py",
-    "nanobot/providers/openai_compat_provider.py",
     "nanobot/utils/searchusage.py"
   ]
 }
