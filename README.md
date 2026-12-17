@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-17 vLLM 非标准 `reasoning_effort` 路由、RM 跨文件并发池与速度规则口径对齐
+
+在 `origin/main`（`7dabfa4`，PR #19）基础上同步三项更新：`nanobot-source` 中 `openai_compat_provider.py` 支持将 `vllm`/`custom` 协议下非标准 `reasoning_effort`（如 `xhigh`、`max`）路由至 `extra_body.chat_template_kwargs.reasoning_effort`，同步扩展 `api_logger.py` 线缆参数记录、`test_generation_budget_logging.py` 回归测试与 `SOURCE_MANIFEST.json`；`chat_with_bot/转换/run_reward_scoring.py` 新增 `--pipeline-files` 跨文件共享并发池、截断思考末尾重复率诊断与离线 A/B 实验钩子，并补齐 `benchmark_reward_scoring.py`、`test_reward_speed.py`、`resume_1216.py`、`check_1216_scores.py` 与文档；同步清理 `skills/mission-planning/SKILL.md` 中与 `"speed": "max"` 冲突的旧版速度说明。
+
+编号“改动／原因／影响”、全仓差异核对表与单测验证记录见 [本次同步说明](reviews/20261217-vllm-reasoning-effort-and-rm-pipeline.md)。
+
 ## 2026-12-16 SFT/RM 打分提示词、客观审计与数据筛选管线同步
 
 在 `review/20261215-speed-altitude-and-prefer-rules`（`7d977fd`，与本地 `AGENTS.md`/`skills/`/`uav_runtime/`/`tests/` 零差异）基础上，同步最新评审提示词 [docs/score_prompt.md](docs/score_prompt.md) 与 `chat_with_bot/转换/` 下全部 SFT 转换、多文件 RM 批量打分、客观审计（`filter_sft_clean.py`）及发布筛选脚本（`export_sft_rl_release.py`、`build_sft_splits_and_mix.py`、`export_eval_summary_xlsx.py` 等），并在 `.gitignore` 忽略 `chat_with_bot/转换/data/` 与 `*.xlsx`。

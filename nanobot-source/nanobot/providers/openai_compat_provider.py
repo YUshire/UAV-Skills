@@ -344,7 +344,7 @@ class OpenAICompatProvider(LLMProvider):
             return False
         name = model_name.lower()
         return not any(token in name for token in ("gpt-5", "o1", "o3", "o4"))
-
+    
     def _build_kwargs(
         self,
         messages: list[dict[str, Any]],
@@ -393,18 +393,32 @@ class OpenAICompatProvider(LLMProvider):
                     kwargs.update(overrides)
                     break
 
+        effort_norm = (
+            reasoning_effort.strip().lower()
+            if isinstance(reasoning_effort, str)
+            else ""
+        )
         disable_local_thinking = (
-            isinstance(reasoning_effort, str)
-            and reasoning_effort.lower() in ("none", "off")
+            effort_norm in ("none", "off")
             and (
                 (spec is not None and spec.name in ("vllm", "custom"))
                 or "qwen" in model_name.lower()
             )
         )
+        # vLLM's OpenAI schema rejects top-level reasoning_effort outside none/low/medium/high (e.g. xhigh, max).
+        use_template_effort = (
+            bool(effort_norm)
+            and effort_norm not in ("none", "low", "medium", "high")
+            and (spec is None or spec.name in ("vllm", "custom"))
+        )
         if disable_local_thinking:
             kwargs.setdefault("extra_body", {}).setdefault(
                 "chat_template_kwargs", {}
             )["enable_thinking"] = False
+        elif use_template_effort:
+            kwargs.setdefault("extra_body", {}).setdefault(
+                "chat_template_kwargs", {}
+            )["reasoning_effort"] = effort_norm
         elif reasoning_effort:
             kwargs["reasoning_effort"] = reasoning_effort
 

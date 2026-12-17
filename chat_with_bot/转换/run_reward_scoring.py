@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from copy import deepcopy
 import hashlib
 import json
@@ -68,7 +69,7 @@ API_KEY = "EMPTY"
 
 LIMIT = None           # 每个文件只打分前 N 条（如先测 5 条填 5）；设为 None 打分全部
 CONCURRENCY = 16        # 并发线程数
-MAX_TOKENS = 12288     # 每次打分最大输出 tokens（含推理思考+JSON，遇 length 截断会自动扩容）
+MAX_TOKENS = 12288     # 每次打分最大输出 tokens（思考模型需留足推理+JSON 预算）
 TIMEOUT = 600          # 单条请求超时秒数
 RESUME = True          # True=断点续跑（跳过对应 scores 文件中已成功打分的条目）；False=重头覆盖
 STRICT_CONFIG_HASH = False  # True=提示词/模型配置变化时强制重评全部旧分；False=默认按 session_key 与轨迹内容续跑
@@ -360,6 +361,15 @@ def compact_trajectory_thinking(prompt_text: str, ratio: float) -> str:
     return head + TRAJ_THINK_RE.sub(_shrink_match, traj)
 
 
+def repeated_tail_fraction(text: str) -> float | None:
+    """末尾 4096 字中重复的 64 字片段占比。只用于诊断，不记录原文或干预生成。"""
+    if not isinstance(text, str) or len(text) < 512:
+        return None
+    tail = text[-4096:]
+    n = len(tail) - 63
+    return round(1 - len({tail[i:i + 64] for i in range(n)}) / n, 4)
+
+
 def call_vllm(
     opener: urllib.request.OpenerDirector,
     api_base: str,
@@ -370,6 +380,8 @@ def call_vllm(
     temperature: float,
     timeout: int,
     disable_thinking: bool,
+    *,
+    top_p: float | None = None,
 ) -> tuple[str, dict[str, Any], str | None]:
     url = api_base.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
@@ -378,6 +390,8 @@ def call_vllm(
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if top_p is not None:
+        payload["top_p"] = top_p
     if disable_thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     req = urllib.request.Request(
@@ -394,6 +408,11 @@ def call_vllm(
     msg = choice["message"]
     content = msg.get("content") or ""
     usage = data.get("usage") or {}
+    if choice.get("finish_reason") == "length":
+        reasoning = msg.get("reasoning") or msg.get("reasoning_content")
+        if not reasoning and "<think>" in content:
+            reasoning = content.split("<think>", 1)[1].split("</think>", 1)[0]
+        usage["reasoning_tail_repeat"] = repeated_tail_fraction(reasoning)
     return content, usage, choice.get("finish_reason")
 
 
@@ -422,6 +441,12 @@ def score_one(
     record: dict[str, Any],
     args: argparse.Namespace,
     prompt_template: str | None = None,
+    *,
+    attempts: list[dict[str, Any]] | None = None,
+    retry_temperature: float | None = None,
+    retry_cap: int = 20480,
+    thinking_temperature: float | None = None,
+    thinking_top_p: float | None = None,
 ) -> tuple[int, str, str, dict[str, Any] | None, str | None, float]:
     qid = str(record.get("q_id") or record.get("case_id") or idx)
     ukey = record_unique_key(record, idx)
@@ -446,11 +471,26 @@ def score_one(
     cur_max_tokens = args.max_tokens
     cur_temperature = args.temperature
     cur_disable_thinking = args.disable_thinking
-    max_cap = 20480
+    max_cap = retry_cap
     note: str | None = None
     last_err: str | None = None
+    length_retry = False
 
     for attempt in range(5):
+        started = time.monotonic()
+        # 仅离线对照实验传入采样覆盖项，不让重试温度泄漏到关思考兜底等路径。
+        temperature = cur_temperature
+        sampling = {}
+        if not cur_disable_thinking:
+            if thinking_temperature is not None:
+                temperature = thinking_temperature
+            if length_retry and retry_temperature is not None:
+                temperature = retry_temperature
+            if thinking_top_p is not None:
+                sampling["top_p"] = thinking_top_p
+        length_retry = False
+        info = dict(attempt=attempt + 1, temperature=temperature, max_tokens=cur_max_tokens,
+                    thinking=not cur_disable_thinking, **sampling)
         try:
             content, usage, finish_reason = call_vllm(
                 opener,
@@ -459,19 +499,32 @@ def score_one(
                 args.model,
                 cur_prompt,
                 cur_max_tokens,
-                cur_temperature,
+                temperature,
                 args.timeout,
                 cur_disable_thinking,
+                **sampling,
             )
+            details = usage.get("completion_tokens_details")
+            info.update(
+                finish_reason=finish_reason,
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                reasoning_tokens=(details.get("reasoning_tokens") if isinstance(details, dict) else None),
+                reasoning_tail_repeat=usage.get("reasoning_tail_repeat"),
+            )
+            if info["reasoning_tokens"] is None:
+                info["reasoning_tokens"] = usage.get("reasoning_tokens")
             try:
                 parsed = extract_json_object(content)
             except ValueError as parse_exc:
+                info["error"] = "parse"
                 last_err = str(parse_exc)
                 # 思考耗尽额度时先扩容一次，仍打转则自动回退关闭思考兜底，避免无限空耗
                 if finish_reason == "length":
                     if not cur_disable_thinking:
                         if cur_max_tokens < max_cap:
                             cur_max_tokens = max_cap
+                            length_retry = True
                             note = f"bumped_max_tokens_to_{cur_max_tokens}"
                             continue
                         cur_disable_thinking = True
@@ -512,8 +565,11 @@ def score_one(
             body = exc.read().decode("utf-8", errors="ignore")
             last_err = f"HTTP {exc.code}: {body[:300]}"
             ctx_info = parse_context_length_error(body)
+            info["error"] = f"http_{exc.code}"
             if exc.code == 400 and ctx_info is not None:
                 max_len, prompt_toks, is_lower_bound = ctx_info
+                info.update(error="context_length", context_limit=max_len, prompt_tokens=prompt_toks,
+                            lower_bound=is_lower_bound)
                 headroom = max_len - prompt_toks - 128
                 if not is_lower_bound and headroom >= 1200 and cur_max_tokens > headroom:
                     cur_max_tokens = headroom
@@ -542,6 +598,7 @@ def score_one(
                 continue
             break
         except Exception as exc:
+            info["error"] = type(exc).__name__
             last_err = str(exc)
             # 思考模式请求超时后直接回退关闭思考，避免连续多次超时拖长总耗时
             if not cur_disable_thinking and (isinstance(exc, TimeoutError) or "timed out" in last_err.lower()):
@@ -551,6 +608,14 @@ def score_one(
                 continue
             time.sleep(1.0)
             continue
+        finally:
+            info["seconds"] = round(time.monotonic() - started, 3)
+            if attempts is not None:
+                attempts.append(info)
+            if "error" in info or info.get("finish_reason") == "length":
+                print(f"  [RM] [{idx}/{total}] {qid} " + " ".join(
+                    f"{key}={value if value is not None else 'unknown'}" for key, value in info.items()
+                ), file=sys.stderr)
 
     return idx, ukey, qid, None, last_err or "未知错误", time.monotonic() - t0
 
@@ -576,6 +641,7 @@ def score_single_file(
     merged_out: Path | None,
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
+    shared_pool: ThreadPoolExecutor | None = None,
 ) -> dict[str, Any]:
     paths = {input_path.resolve(), scores_out.resolve()}
     if len(paths) != 2 or (not args.no_attach and merged_out is not None and merged_out.resolve() in paths):
@@ -638,7 +704,8 @@ def score_single_file(
     stream_mode = "a" if (effective_resume and scores_out.exists()) else "w"
 
     with scores_out.open(stream_mode, encoding="utf-8") as f_out:
-        with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+        with (nullcontext(shared_pool) if shared_pool is not None else
+              ThreadPoolExecutor(max_workers=max(1, args.concurrency))) as pool:
             futs = {
                 pool.submit(score_one, i, len(records), rec, args, prompt_template): i
                 for i, rec in pending
@@ -742,6 +809,8 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS, help=f"每次打分最大输出 tokens（默认 {MAX_TOKENS}）")
     parser.add_argument("--temperature", type=float, default=0.0, help="采样温度（默认 0.0）")
     parser.add_argument("--concurrency", type=int, default=CONCURRENCY, help=f"并发线程数（默认 {CONCURRENCY}）")
+    parser.add_argument("--pipeline-files", action="store_true",
+                        help="相邻文件共用同一并发池，前一文件收尾时提前处理下一文件；总并发不变")
     parser.add_argument("--timeout", type=int, default=TIMEOUT, help=f"单条请求超时秒数（默认 {TIMEOUT}）")
     parser.add_argument("--limit", type=int, default=LIMIT, help=f"每个文件仅跑前 N 条（默认：{LIMIT}，None 表示全部）")
     parser.add_argument("--resume", action=argparse.BooleanOptionalAction, default=RESUME, help=f"跳过对应 scores 文件中已成功打分的条目（默认：{RESUME}）")
@@ -776,13 +845,23 @@ def main() -> None:
     else:
         jobs.append((DEFAULT_INPUT, args.scores_out or DEFAULT_SCORES_OUT, args.merged_out or DEFAULT_MERGED_OUT))
 
-    summaries: list[dict[str, Any]] = []
-    total_errors = 0
-    for idx_f, (ip, sc_out, mg_out) in enumerate(jobs, 1):
+    def grade_file(idx_f, job, pool=None):
+        ip, sc_out, mg_out = job
         print(f"\n{'=' * 24} [{idx_f}/{len(jobs)}] {ip.name} {'=' * 24}", file=sys.stderr)
-        st = score_single_file(ip, sc_out, mg_out, args, parser)
-        summaries.append(st)
-        total_errors += st["errors"]
+        return score_single_file(ip, sc_out, mg_out, args, parser, pool)
+
+    if args.pipeline_files and len(jobs) > 1:
+        paths = [p.resolve() for job in jobs for p in job if p is not None]
+        if len(paths) != len(set(paths)):
+            parser.error("--pipeline-files 各文件的输入、账本、合并路径不得重叠")
+        # 两个文件各自管理账本，只有共享池能发出 RM 请求。避免所有输入同时驻留内存。
+        with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
+            with ThreadPoolExecutor(max_workers=2) as drivers:
+                futures = [drivers.submit(grade_file, i, job, pool) for i, job in enumerate(jobs, 1)]
+                summaries = [f.result() for f in futures]
+    else:
+        summaries = [grade_file(i, job) for i, job in enumerate(jobs, 1)]
+    total_errors = sum(st["errors"] for st in summaries)
 
     if len(summaries) > 1:
         print("\n==================== 多文件 RM 打分总览 ====================")
