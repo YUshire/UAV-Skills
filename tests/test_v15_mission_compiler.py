@@ -702,6 +702,96 @@ class TestV2MissionCompiler(unittest.TestCase):
         self.assertEqual(r3["status"], "OK")
         self.assertAlmostEqual(r3["summary"]["participants"][0]["speed"], float(fleet["UAV-129"]["max_speed"]), places=2)
 
+    def test_test74_capabilities_diagonal_entry_segmented_speed_and_track_alt(self):
+        from uav_runtime.area_route import LocalFrame, boundary, normalize_entry_side, sweep
+        from uav_runtime.ir_resolver import load_full_fleet
+        fleet = {r["uav_id"]: r for r in load_full_fleet()}
+
+        # 1. 8-direction entry_side geometry (rectangle corner, circle 45-deg, coverage corner, Chinese alias)
+        self.assertEqual(normalize_entry_side("东北角"), "northeast")
+        self.assertEqual(normalize_entry_side("西南方向"), "southwest")
+        rect_ne = boundary(50.0, 25.0, False, 10.0, direction="cw", entry_side="northeast")
+        self.assertAlmostEqual(rect_ne[0][0], 50.0, places=3)
+        self.assertAlmostEqual(rect_ne[0][1], 25.0, places=3)
+        circ_sw = boundary(40.0, 40.0, True, 5.0, direction="ccw", entry_side="southwest")
+        self.assertLess(circ_sw[0][0], -20.0)
+        self.assertLess(circ_sw[0][1], -20.0)
+        cov_se = sweep(50.0, 25.0, False, 10.0, entry_side="southeast")
+        self.assertGreater(cov_se[0][0], 0.0)
+        self.assertLess(cov_se[0][1], 0.0)
+
+        # 2. Direct task_graph: redundant approach transit(speed="max") + search(work_speed=4, entry_side="东北")
+        r_tg = self._track(compile_and_plan({
+            "uav_filter": {"uav_ids": ["UAV-016"]},
+            "nodes": [
+                {"id": "M1", "action": "transit", "speed": "max", "params": {"target": "淡水河口反登陆野战阵地"}},
+                {
+                    "id": "S1", "action": "search", "work_speed": 4,
+                    "job": {"place": "淡水河口反登陆野战阵地", "shape": "circle", "radius": 175, "path_mode": "boundary", "entry_side": "东北", "direction": "cw", "laps": 3},
+                    "params": {"targets": ["带天线的装甲车"]},
+                },
+                {"id": "R1", "action": "return"},
+            ],
+            "edges": [{"from": "M1", "to": "S1", "on": "completed"}, {"from": "S1", "to": "R1", "on": "not_found"}],
+        }))
+        self.assertEqual(r_tg["status"], "OK")
+        self.assertTrue(r_tg["validated"])
+        art_tg = json.loads(Path(r_tg["artifact_file"]).read_text(encoding="utf-8"))
+        acts_tg = art_tg["data"]["scenarios"][0]["synthesized_actions"]["UAV-016"]["actions"]
+        fp_speeds = [a["params"].get("speed") for a in acts_tg if a["cmd"] == "follow_path"]
+        pm_speeds = [a["params"].get("speed") for a in acts_tg if a["cmd"] == "patrol_move"]
+        self.assertAlmostEqual(fp_speeds[0], float(fleet["UAV-016"]["max_speed"]), places=2)
+        self.assertTrue(pm_speeds and all(abs(s - 4.0) < 1e-3 for s in pm_speeds), pm_speeds)
+        self.assertIn("从东北侧切入", r_tg["summary"]["reply"])
+
+        # 3. Groups path: transit(speed="max") + patrol (default cruise_speed) keeps approach max & work cruise distinct
+        r_grp = self._track(compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "uav_filter": {"uav_ids": ["UAV-016"]},
+                "tasks": [
+                    {"action": "transit", "place": "淡水河口反登陆野战阵地", "speed": "max"},
+                    {"action": "patrol", "place": "淡水河口反登陆野战阵地", "shape": "rectangle", "length": 100, "width": 60, "path_mode": "boundary", "entry_side": "southeast", "laps": 1},
+                ],
+            }]
+        }))
+        self.assertEqual(r_grp["status"], "OK")
+        self.assertTrue(r_grp["validated"])
+        art_grp = json.loads(Path(r_grp["artifact_file"]).read_text(encoding="utf-8"))
+        acts_grp = art_grp["data"]["scenarios"][0]["synthesized_actions"]["UAV-016"]["actions"]
+        fp_g = [a["params"].get("speed") for a in acts_grp if a["cmd"] == "follow_path"]
+        pm_g = [a["params"].get("speed") for a in acts_grp if a["cmd"] == "patrol_move"]
+        self.assertAlmostEqual(fp_g[0], float(fleet["UAV-016"]["max_speed"]), places=2)
+        self.assertAlmostEqual(pm_g[0], float(fleet["UAV-016"]["cruise_speed"]), places=2)
+
+        # 4. Track node with per-node flight_alt + slow speed + duration_s + max_distance_m
+        r_trk = self._track(compile_and_plan({
+            "uav_filter": {"uav_ids": ["UAV-162"]},
+            "nodes": [
+                {
+                    "id": "S1", "action": "search",
+                    "job": {"place": "新北深坑军事通信中继站", "offset": {"direction": "正东", "distance_m": 59}, "shape": "circle", "radius": 25, "path_mode": "boundary", "entry_side": "northwest", "direction": "ccw", "laps": 2},
+                    "params": {"targets": ["油罐车"]},
+                },
+                {
+                    "id": "K1", "action": "track", "flight_alt": 45, "speed": 4,
+                    "params": {"target": "油罐车", "duration_s": 180, "max_distance_m": 2000},
+                },
+            ],
+            "edges": [{"from": "S1", "to": "K1", "on": "found"}],
+        }))
+        self.assertEqual(r_trk["status"], "OK")
+        self.assertTrue(r_trk["validated"])
+        art_trk = json.loads(Path(r_trk["artifact_file"]).read_text(encoding="utf-8"))
+        found_sc = next(sc for sc in art_trk["data"]["scenarios"] if sc.get("events", {}).get("S1") == "found")
+        synth_162 = found_sc["synthesized_actions"]["UAV-162"]
+        self.assertTrue(synth_162["fc_actions_validated"])
+        trk_act = next(a for a in synth_162["actions"] if a["cmd"] == "track")
+        self.assertAlmostEqual(trk_act["params"]["altitude"], 45.0, places=2)
+        self.assertAlmostEqual(trk_act["params"]["speed"], 4.0, places=2)
+        self.assertEqual(trk_act["params"]["duration_s"], 180)
+        self.assertEqual(trk_act["params"]["max_distance_m"], 2000)
+
 
 if __name__ == "__main__":
     unittest.main()

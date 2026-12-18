@@ -7,6 +7,7 @@ import json
 from typing import Any, Callable
 
 from .atomic.common import compact_stdout_payload
+from .delivery_draft import SCOPE_NOTE, graph_notes, scenario_condition
 
 _ACTIONS_FILE_HINT = (
     "（逐机精简动作序列已写入本次返回的 summary.actions_file，请读取 summary.actions_file 1 次并按机号逐个取出对应的 JSON 数组 [...] 原样输出代码块，严禁去掉方括号、删改 task_id/step_id 或读取原始大产物。）"
@@ -48,7 +49,7 @@ def render_blocked_draft(issues: list[dict[str, str]], status: str) -> str:
     alts = "；".join(dict.fromkeys(iss["alternative"] for iss in issues if iss.get("alternative")))
     if not is_clarify and not is_commonsense:
         lines.append("- **当前能力边界**：系统仅配备高清相机、红外相机与激光雷达（纯空中感知平台），基于 7 类飞控底层动作（解锁、起飞、航点飞行、区域巡逻、自主盒子探索、悬停、降落）与已接入接口动作执行任务。")
-    lines.append("- **处理状态**：本次任务未生成可执行动作序列，尚未下发。")
+    lines.append("- 本次未生成可执行动作序列，尚未下发。其余要求尚未逐项核实。")
     lines.append("")
     lines.append("### 请您确认或调整")
     lines.append(alts or "请补充或调整任务要求后，我再为您重新规划。")
@@ -74,8 +75,8 @@ def render_static_draft(
         end_policy = "按各架机任务要求分别采用往返返航降落或单程原地悬停"
 
     uav_list = "、".join(p["uav_id"] for p in participants)
-    prefix = "可行性评估已完成（只评估不下发）" if feasibility_only else "方案已生成并检查，尚未下发"
-    lines = ["### 规划结论", f"{prefix}：已由 {uav_list} 完成本次可执行子任务规划。"]
+    prefix = "可行性评估已完成（只评估不下发）" if feasibility_only else "已生成方案草稿"
+    lines = ["### 规划结论", f"{prefix}，涉及 {uav_list}。", SCOPE_NOTE]
     for b in blocked_notes:
         lines.append(f"- **部分子任务受阻未规划（{b.get('scope', '子任务')}）**：{b.get('reason')}（建议：{b.get('alternative', '调整该项要求')}）")
 
@@ -95,7 +96,6 @@ def render_static_draft(
         if act_blocks:
             lines.append("")
             lines.extend(act_blocks)
-        lines.extend(["", "回复“确认”即按上述方案执行；如需调整可直接说明。"])
     return "\n".join(lines)
 
 
@@ -118,8 +118,8 @@ def render_graph_draft(
         lines.extend(["", "### 请您确认或调整", "请根据上述限制调整航高、速度、机型或任务参数后重新规划。"])
         return "\n".join(lines)
 
-    prefix = "可行性评估已完成（只评估不下发）" if feasibility_only else "方案已生成并检查，尚未下发"
-    lines = ["### 规划结论", f"{prefix}：已按多阶段任务依赖关系完成规划。"]
+    prefix = "可行性评估已完成（只评估不下发）" if feasibility_only else "已生成方案草稿"
+    lines = ["### 规划结论", f"{prefix}。", *graph_notes(tg_summary)]
     for b in blocked_notes:
         lines.append(f"- **部分子任务受阻未规划（{b.get('scope', '子任务')}）**：{b.get('reason')}（建议：{b.get('alternative', '调整该项要求')}）")
 
@@ -129,7 +129,9 @@ def render_graph_draft(
     has_any_actions = False
     for sc in scenarios:
         bid = sc.get("scenario_id") or "B1"
-        cond = sc.get("condition") or "主路径"
+        cond = scenario_condition(sc)
+        if sc.get("same_assignments_as"):
+            all_alerts.append(f"[{bid}] {cond}时沿用 {sc['same_assignments_as']} 的分配，待定项另行核对。")
         for a in sc.get("assignments") or []:
             uid = a["uav_id"]
             jobs_s = "、".join(a.get("jobs") or []) or "接口/飞行步骤"
@@ -159,7 +161,6 @@ def render_graph_draft(
             lines.extend(["### 动作序列", _ACTIONS_FILE_HINT])
         elif len(action_blocks) > 1:
             lines.extend(action_blocks)
-        lines.extend(["", "回复“确认”即按上述方案执行；如需调整可直接说明。"])
     return "\n".join(lines)
 
 

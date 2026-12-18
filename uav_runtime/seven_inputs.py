@@ -3,6 +3,7 @@ from copy import deepcopy
 import importlib.util
 import math
 
+from .area_route import VALID_ENTRY_SIDES, normalize_entry_side
 from .atomic.common import AtomicError, require, required
 from .budget_math import DEFAULT_REF_ALT_M
 from .direct_path import EARTH_RADIUS_M, direct_route
@@ -423,9 +424,10 @@ def resolve_jobs(data):
             step['partition_mode'] = partition_mode
         entry_side = item.get('entry_side')
         if entry_side is not None:
-            if entry_side not in ('south', 'north', 'east', 'west'):
-                raise AtomicError('INVALID_ARGUMENT', 'entry_side 须为 south/north/east/west', job_id=jid)
-            step['entry_side'] = entry_side
+            try:
+                step['entry_side'] = normalize_entry_side(entry_side)
+            except ValueError as exc:
+                raise AtomicError('INVALID_ARGUMENT', f"entry_side 须为 {'/'.join(VALID_ENTRY_SIDES)}", job_id=jid) from exc
         direction = item.get('direction')
         if direction is not None:
             if direction not in ('cw', 'ccw'):

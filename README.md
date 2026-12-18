@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-18 定向组合约束能力补齐、交付复核与重复试跑保护更新
+
+在 `origin/main`（`0aa92b1`，PR #20）基础上，针对 `test_74` 定向评估暴露出的能力缺口与交付复核问题完成全链路同步：`uav_runtime` 新增 8 方向切入（含斜向 `northeast`/`northwest`/`southeast`/`southwest` 与中文别称归一化）、修复 `task_graph` 与 `groups` 同中心接近转场折叠时静默丢弃分段速度/航高的问题、新增节点级 `flight_alt` 与 `track`/`observe`/`scan` 的 `speed`/`altitude`/`max_distance_m` 支持并补齐端到端回归测试；同步更新 `AGENTS.md`、`mission-planning` 技能/参考文档、`delivery_draft.py`/`draft_renderer.py` 交付诚实度模板、客观审计 `chat_with_bot/转换/filter_sft_clean.py`（排除选机门槛误报全速并覆盖新动作参数），并在 `chat_with_bot/` 新增 `delivery_review.py`（基于实际动作与摘要证据核验）、`retry_review.py`、`review_traces.py` 及便携版 `chat_single.py` 复核/防重试集成。
+
+编号“改动／原因／影响”、全仓差异核对表与 107 项全量单测验证记录见 [本次同步说明](reviews/20261218-test74-capabilities-and-delivery-review.md)。
+
 ## 2026-12-17 vLLM 非标准 `reasoning_effort` 路由、RM 跨文件并发池与速度规则口径对齐
 
 在 `origin/main`（`7dabfa4`，PR #19）基础上同步三项更新：`nanobot-source` 中 `openai_compat_provider.py` 支持将 `vllm`/`custom` 协议下非标准 `reasoning_effort`（如 `xhigh`、`max`）路由至 `extra_body.chat_template_kwargs.reasoning_effort`，同步扩展 `api_logger.py` 线缆参数记录、`test_generation_budget_logging.py` 回归测试与 `SOURCE_MANIFEST.json`；`chat_with_bot/转换/run_reward_scoring.py` 新增 `--pipeline-files` 跨文件共享并发池、截断思考末尾重复率诊断与离线 A/B 实验钩子，并补齐 `benchmark_reward_scoring.py`、`test_reward_speed.py`、`resume_1216.py`、`check_1216_scores.py` 与文档；同步清理 `skills/mission-planning/SKILL.md` 中与 `"speed": "max"` 冲突的旧版速度说明。

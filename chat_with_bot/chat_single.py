@@ -17,6 +17,8 @@ from nanobot.utils.helpers import safe_filename
 from nanobot.providers.api_logger import install_api_logger, set_session_key, get_session_messages
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delivery_review import display_text, review
+from retry_review import run_chat
 from extract_llm_calls import _extract_think
 
 WORKSPACE = Path(os.environ.get("UAV_WORKSPACE", Path(__file__).resolve().parents[1])).resolve()
@@ -177,18 +179,23 @@ async def main(Q, session_key, install_logger=True):
     if old_session.exists():
         old_session.unlink()
 
-    result = await bot.run(Q, session_key=session_key)
+    reply_content, stopped = await run_chat(bot, Q, session_key)
 
     # 从 API logger 获取本次对话的完整 messages
-    messages = get_session_messages(session_key)
+    messages = stopped.messages if stopped else get_session_messages(session_key)
     skills_used = extract_skills_from_messages(messages) if messages else []
 
     # reply 兜底：bot.run() 返回的 result.content 偶尔为空，但 messages 里最后一条 assistant 实际有内容
-    reply_content = result.content
-    if reply_content is None or (isinstance(reply_content, str) and not reply_content.strip()):
+    if not stopped and (reply_content is None or (isinstance(reply_content, str) and not reply_content.strip())):
         fallback = _last_assistant_content(messages)
         if fallback:
             reply_content = fallback
+
+    report = review(Q, reply_content, messages)
+    if stopped:
+        report["hold"] = [str(stopped) + "，已停止试跑"]
+        report["interrupted"] = True
+    displayed = display_text(reply_content, report)
 
     # 提取最后一条 assistant 的 reasoning_content 作为 think
     think = None
@@ -202,14 +209,15 @@ async def main(Q, session_key, install_logger=True):
         print('=' * 25 + '推理记录（调试）' + '=' * 25)
         print(think)
     print('=' * 25 + '最终回复' + '=' * 25)
-    print(reply_content or "")
+    print(displayed or "")
 
     record = {
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
         "session_key": session_key,
         "query": Q,
         "think": think,
-        "output": reply_content,
+        "output": displayed,
+        "delivery_review": report,
         "skills_used": skills_used,
     }
     with open(OUTPUT_PATH, "a", encoding="utf-8") as f:
@@ -220,7 +228,8 @@ async def main(Q, session_key, install_logger=True):
         trace_record = {
             "session_key": session_key,
             "q": Q,
-            "reply": reply_content,
+            "reply": reply_content,  # Keep the original reply for evaluation.
+            "delivery_review": report,
             "msg_len": sum(len(json.dumps(m, ensure_ascii=False)) for m in messages),
             "skill_used_in_this_tra": skills_used,
             "messages": messages,  # 直接来自 API logger 内存缓存，无转义问题
