@@ -22,7 +22,7 @@
    ```
    - 默认 `{"land_on_return": true}`；仅明确要求盘旋/悬停/待命/不返航时写 `{"land_on_return": false, "on_search_complete": "HOLD"}`。
    - 发现后跟踪：在 `policies` 增加 `"on_first_confirmed": "APPROACH_AND_TRACK", "tracking_target_ids": ["<target_id>"]`。
-4. **日常中文表达**：全文纯中文（无英文开场白）；禁用 `dry-run`、`离线校验`、`本地校验`、`mock`、`submitted`、`中央下发通道`、`任务入口`、`规划工具`、`独立接口步骤`、`task_graph_plan`、脚本及绝对路径等内部术语；未提交一律写“方案已生成并检查，尚未下发”。
+4. **日常中文表达**：全文纯中文（无英文开场白）；禁用 `dry-run`、`离线校验`、`本地校验`、`mock`、`submitted`、`中央下发通道`、`任务入口`、`规划工具`、`独立接口步骤`、`task_graph_plan`、脚本及绝对路径等内部术语；仅说明实际生成或受阻的内容及未下发状态。未核对的要求逐项列出，不承诺确认后执行。
 
 ---
 

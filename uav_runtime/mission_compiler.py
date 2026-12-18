@@ -307,9 +307,9 @@ def _compile_groups_to_graph(
                 and idx_t + 1 < len(raw_tasks)
                 and (raw_tasks[idx_t + 1].get("action") or raw_tasks[idx_t + 1].get("task_type") or "search") in _STATIC_ACTIONS
                 and _same_task_location(t, raw_tasks[idx_t + 1])
+                and t.get("speed") is None
+                and t.get("flight_alt") is None
             ):
-                if t.get("speed") is not None and raw_tasks[idx_t + 1].get("speed") is None:
-                    raw_tasks[idx_t + 1] = {**raw_tasks[idx_t + 1], "speed": t["speed"]}
                 continue
             cleaned_tasks.append(t)
 
@@ -333,7 +333,7 @@ def _compile_groups_to_graph(
                 node["job"] = job
             else:
                 params = dict(task.get("params") or {})
-                for k in ("target", "targets", "description", "duration_s", "mode", "stop_condition",
+                for k in ("target", "targets", "description", "duration_s", "max_distance_m", "mode", "stop_condition",
                           "until_step", "lon", "lat", "longitude", "latitude"):
                     if task.get(k) is not None and k not in params:
                         params[k] = task[k]
@@ -350,6 +350,8 @@ def _compile_groups_to_graph(
                 node["speed"] = task["speed"]
             if task.get("work_speed") is not None:
                 node["work_speed"] = task["work_speed"]
+            if task.get("flight_alt") is not None:
+                node["flight_alt"] = task["flight_alt"]
             nodes.append(node)
             if prev_nid is not None:
                 edges.append({"from": prev_nid, "to": nid, "on": task.get("on") or "completed"})
@@ -529,6 +531,8 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
                 for skey in ("speed", "work_speed"):
                     if node.get(skey) is not None:
                         node[skey] = _normalize_speed_spec(node[skey], f"node.{skey}")
+                if node.get("flight_alt") is not None:
+                    finite(node["flight_alt"], "node.flight_alt", True)
     for params in groups or [ir_work]:
         prefix = params.get("group_id", "mission")
         for key in ("speed", "work_speed"):
@@ -672,11 +676,12 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
 
             num_spds = [s for s in (g.get("speed"), *(t.get("speed") for t in g["tasks"])) if isinstance(s, (int, float))]
             num_wspds = [s for s in (g.get("work_speed"), *(t.get("work_speed") for t in g["tasks"])) if isinstance(s, (int, float))]
+            num_alts = [float(a) for a in (g.get("flight_alt"), *(t.get("flight_alt") for t in g["tasks"])) if isinstance(a, (int, float))]
             cands, diag = _filter_candidates_for_group(
                 fleet,
                 g.get("uav_filter") or {},
                 env,
-                g.get("flight_alt"),
+                max(num_alts) if num_alts else g.get("flight_alt"),
                 max(num_spds) if num_spds else g.get("speed"),
                 max(num_wspds) if num_wspds else g.get("work_speed"),
                 group_centers,
@@ -734,12 +739,13 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
                 }
 
         # Stage 4: Route to Static Pipeline Engine vs Task Graph Engine
-        has_task_speed_override = any(
+        has_task_override = any(
             (t.get("speed") is not None and t.get("speed") != g.get("speed"))
             or (t.get("work_speed") is not None and t.get("work_speed") != g.get("work_speed"))
+            or (t.get("flight_alt") is not None and t.get("flight_alt") != g.get("flight_alt"))
             for g in groups for t in g["tasks"]
         )
-        pure_static = (not has_task_speed_override) and all(
+        pure_static = (not has_task_override) and all(
             (t.get("action") or t.get("task_type") or "search") in _STATIC_ACTIONS and t.get("on") in (None, "completed")
             for g in groups for t in g["tasks"]
         )
@@ -1020,9 +1026,15 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
                 if j.get("place") and j["place"] in used_places:
                     first_center = _place_center_coords(used_places[j["place"]])
                     break
+            g_nodes = tg_req.get("nodes") or []
+            num_spds = [s for s in (tg_req.get("speed"), *(n.get("speed") for n in g_nodes)) if isinstance(s, (int, float))]
+            num_wspds = [s for s in (tg_req.get("work_speed"), *(n.get("work_speed") for n in g_nodes)) if isinstance(s, (int, float))]
+            num_alts = [float(a) for a in (tg_req.get("flight_alt"), *(n.get("flight_alt") for n in g_nodes)) if isinstance(a, (int, float))]
             cands, diag = _filter_candidates_for_group(
                 fleet, request["uav_filter"], env,
-                tg_req.get("flight_alt"), tg_req.get("speed"), tg_req.get("work_speed"),
+                max(num_alts) if num_alts else tg_req.get("flight_alt"),
+                max(num_spds) if num_spds else tg_req.get("speed"),
+                max(num_wspds) if num_wspds else tg_req.get("work_speed"),
                 first_center, top_excl,
             )
             if not cands:

@@ -65,9 +65,13 @@ def validate(request):
     nodes, indexed = [], {}
     for item in raw:
         require(item, "node", dict)
-        allowed_node_keys = {"id", "action", "uav_id", "job", "params", "join", "actor_mode", "speed", "work_speed"}
+        allowed_node_keys = {"id", "action", "uav_id", "job", "params", "join", "actor_mode", "speed", "work_speed", "flight_alt"}
         if set(item) - allowed_node_keys:
             _invalid("节点含不支持的字段", fields=sorted(set(item) - allowed_node_keys))
+        if item.get("flight_alt") is not None:
+            node_alt = finite(item["flight_alt"], "node.flight_alt", True)
+            if node_alt <= 0.3:
+                _invalid("节点航高须大于0.3米；上限由参与机型升限决定")
         for skey in ("speed", "work_speed"):
             if item.get(skey) is not None:
                 sval = item[skey]
@@ -88,12 +92,14 @@ def validate(request):
         if node["join"] not in ("all", "any"):
             _invalid("join须为all或any", node_id=nid)
         params = require(node.setdefault("params", {}), "params", dict)
-        permitted_params = {"duration_s", "target", "targets", "mode", "description", "until_step",
+        permitted_params = {"duration_s", "max_distance_m", "target", "targets", "mode", "description", "until_step",
                             "lon", "lat", "longitude", "latitude", "stop_condition"}
         if set(params) - permitted_params:
             _invalid("步骤参数尚未支持，不能忽略用户要求", node_id=nid, fields=sorted(set(params) - permitted_params))
         if "duration_s" in params:
             finite(params["duration_s"], "duration_s", True)
+        if "max_distance_m" in params:
+            finite(params["max_distance_m"], "max_distance_m", True)
         if "stop_condition" in params and (not isinstance(params["stop_condition"], str) or not params["stop_condition"].strip()):
             _invalid("stop_condition须为非空字符串", node_id=nid)
         for coord_k in ("lon", "lat", "longitude", "latitude"):

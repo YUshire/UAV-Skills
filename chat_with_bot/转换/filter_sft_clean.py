@@ -27,7 +27,11 @@ _RE_THINK = re.compile(r"<think>.*?</think>", re.S)
 _RE_SKILL_READ = re.compile(r"/skills/([a-z0-9-]+)/SKILL\.md")
 _RE_UAV_ID = re.compile(r"(UAV-\d+)")
 
-RE_FULLSPEED = re.compile(r"全速|最高速|最大速度|最快速度|极速|满速|最大航速|最高航速")
+# A numeric capability filter is not a request to operate at that limit.
+RE_FULLSPEED = re.compile(
+    r"全速|极速|满速|(?:最高速度?|最大速度|最快速度|最大航速|最高航速)"
+    r"(?!度?\s*(?:不低于|不高于|至少|至多|大于|小于|达到|为|[≥≤><=]+)\s*\d)"
+)
 RE_SLOWSPEED = re.compile(r"低速|慢速|缓慢|缓速|慢飞")
 RE_ALT = re.compile(
     r"(?:高度|航高|海拔|升至|爬升至|保持在?|维持在?|上空高?)\s*(\d+(?:\.\d+)?)\s*米(?!\s*(?:以内|以上|以下|间距|距离|半径|直径))"
@@ -109,11 +113,11 @@ def _extract_delivered_uav_metrics(reply: str, msgs: list[Any]) -> tuple[dict[st
                 continue
             cmd = step.get("cmd")
             params = step.get("params") if isinstance(step.get("params"), dict) else {}
-            if cmd == "takeoff" and isinstance(params.get("altitude"), (int, float)):
+            if cmd in ("takeoff", "track", "observe", "scan", "hover") and isinstance(params.get("altitude"), (int, float)):
                 slot["alts"].add(round(float(params["altitude"]), 3))
             if cmd in ("takeoff", "follow_path") and isinstance(params.get("speed"), (int, float)):
                 slot["transit_speeds"].add(round(float(params["speed"]), 3))
-            if cmd == "patrol_move" and isinstance(params.get("speed"), (int, float)):
+            if cmd in ("patrol_move", "track", "observe", "scan") and isinstance(params.get("speed"), (int, float)):
                 slot["work_speeds"].add(round(float(params["speed"]), 3))
             if cmd == "fuel_explore" and isinstance(params.get("max_vel"), (int, float)):
                 slot["work_speeds"].add(round(float(params["max_vel"]), 3))

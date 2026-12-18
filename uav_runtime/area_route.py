@@ -77,19 +77,61 @@ def segment_count(distance, spacing):
     return max(1, math.ceil(distance / spacing))
 
 
-VALID_ENTRY_SIDES = ("south", "north", "east", "west")
+VALID_ENTRY_SIDES = (
+    "south", "north", "east", "west",
+    "northeast", "southeast", "northwest", "southwest",
+)
 VALID_DIRECTIONS = ("ccw", "cw")
 
+_ENTRY_SIDE_ALIASES = {
+    "s": "south", "n": "north", "e": "east", "w": "west",
+    "ne": "northeast", "se": "southeast", "nw": "northwest", "sw": "southwest",
+    "南": "south", "正南": "south", "北": "north", "正北": "north",
+    "东": "east", "正东": "east", "西": "west", "正西": "west",
+    "东北": "northeast", "东南": "southeast", "西北": "northwest", "西南": "southwest",
+}
 
-def _side_anchor(half_x, half_y, entry_side):
-    if entry_side == "south":
+
+def normalize_entry_side(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"entry_side must be one of {VALID_ENTRY_SIDES}")
+    s = value.strip().lower()
+    if s in VALID_ENTRY_SIDES:
+        return s
+    cleaned = s.replace("-", "").replace("_", "").replace(" ", "")
+    if cleaned in VALID_ENTRY_SIDES:
+        return cleaned
+    for suffix in ("方向", "角点", "侧边", "方", "侧", "角", "点"):
+        if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+            cleaned = cleaned[:-len(suffix)]
+            break
+    if cleaned in _ENTRY_SIDE_ALIASES:
+        return _ENTRY_SIDE_ALIASES[cleaned]
+    raise ValueError(f"entry_side must be one of {VALID_ENTRY_SIDES}")
+
+
+def _side_anchor(half_x, half_y, entry_side, circle=False):
+    side = normalize_entry_side(entry_side)
+    if side == "south":
         return (0.0, -half_y)
-    if entry_side == "north":
+    if side == "north":
         return (0.0, half_y)
-    if entry_side == "west":
+    if side == "west":
         return (-half_x, 0.0)
-    if entry_side == "east":
+    if side == "east":
         return (half_x, 0.0)
+    dx = (half_x / math.sqrt(2.0)) if circle else half_x
+    dy = (half_y / math.sqrt(2.0)) if circle else half_y
+    if side == "northeast":
+        return (dx, dy)
+    if side == "southeast":
+        return (dx, -dy)
+    if side == "northwest":
+        return (-dx, dy)
+    if side == "southwest":
+        return (-dx, -dy)
     raise ValueError(f"entry_side must be one of {VALID_ENTRY_SIDES}")
 
 
@@ -115,7 +157,7 @@ def boundary(half_x, half_y, circle, spacing, direction="ccw", entry_side=None):
     if direction == "cw":
         ring = [ring[0]] + list(reversed(ring[1:]))
     if entry_side is not None:
-        anchor = _side_anchor(half_x, half_y, entry_side)
+        anchor = _side_anchor(half_x, half_y, entry_side, circle=circle)
         start_idx = min(range(len(ring)), key=lambda i: math.hypot(ring[i][0] - anchor[0], ring[i][1] - anchor[1]))
         ring = ring[start_idx:] + ring[:start_idx]
     return ring + [ring[0]]
@@ -123,14 +165,14 @@ def boundary(half_x, half_y, circle, spacing, direction="ccw", entry_side=None):
 
 def sweep(half_x, half_y, circle, spacing, entry_side=None):
     # Each track bisects a strip. A circle smaller than one strip has a full diameter track.
-    if entry_side not in (None, *VALID_ENTRY_SIDES):
-        raise ValueError(f"entry_side must be one of {VALID_ENTRY_SIDES}")
-    vertical = entry_side in ("west", "east")
+    side = normalize_entry_side(entry_side)
+    vertical = side in ("west", "east")
     span = 2 * half_x if vertical else 2 * half_y
     count = segment_count(span, spacing)
     if 2 * count + 1 > MAX_WAYPOINTS:
         raise ValueError(f"coverage exceeds {MAX_WAYPOINTS} waypoints; increase lane spacing")
-    indices = range(count - 1, -1, -1) if entry_side in ("north", "east") else range(count)
+    indices = range(count - 1, -1, -1) if side in ("north", "east", "northeast", "northwest") else range(count)
+    east_first = side in ("northeast", "southeast")
     points = []
     for step_idx, i in enumerate(indices):
         if vertical:
@@ -141,7 +183,10 @@ def sweep(half_x, half_y, circle, spacing, entry_side=None):
         else:
             y = half_y * ((2 * i + 1) / count - 1)
             extent = math.sqrt(max(0.0, (half_y - y) * (half_y + y))) if circle else half_x
-            start_x = extent if step_idx % 2 else -extent
+            if east_first:
+                start_x = -extent if step_idx % 2 else extent
+            else:
+                start_x = extent if step_idx % 2 else -extent
             points.extend([(start_x, y), (-start_x, y)])
     return points
 
@@ -179,14 +224,14 @@ def query_area(args):
         raise ValueError("area dimensions are too small to represent")
 
     lon, lat = getattr(args, "start_lon", None), getattr(args, "start_lat", None)
-    entry_side = getattr(args, "entry_side", None)
+    entry_side = normalize_entry_side(getattr(args, "entry_side", None))
     direction = getattr(args, "direction", "ccw") or "ccw"
     if (lon is None) != (lat is None):
         raise ValueError("start-lon and start-lat must be supplied together")
     if lon is not None:
         entry = frame.to_xy(lon, lat)
     elif entry_side is not None:
-        entry = _side_anchor(half_x, half_y, entry_side)
+        entry = _side_anchor(half_x, half_y, entry_side, circle=circle)
     else:
         entry = (0.0, 0.0)
     if circle:
@@ -352,8 +397,13 @@ def circle_sector_segments(radius, spacing, count, entry_side=None):
     if count == 1:
         return [sweep(radius, radius, True, spacing, entry_side=entry_side)]
     alpha = math.tau / count
-    base_angles = {"east": 0.0, "north": math.pi / 2.0, "west": math.pi, "south": 1.5 * math.pi}
-    theta0 = base_angles.get(entry_side, 0.0)
+    base_angles = {
+        "east": 0.0, "northeast": math.pi / 4.0,
+        "north": math.pi / 2.0, "northwest": 3.0 * math.pi / 4.0,
+        "west": math.pi, "southwest": 5.0 * math.pi / 4.0,
+        "south": 1.5 * math.pi, "southeast": 7.0 * math.pi / 4.0,
+    }
+    theta0 = base_angles.get(normalize_entry_side(entry_side), 0.0)
     y_max = radius if abs(alpha - math.pi) <= 1e-9 else radius * math.sin(alpha / 2.0)
     n_strips = max(2, segment_count(2.0 * y_max, spacing))
     segments = []
