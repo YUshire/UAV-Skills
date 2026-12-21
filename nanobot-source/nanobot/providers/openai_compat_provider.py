@@ -378,7 +378,9 @@ class OpenAICompatProvider(LLMProvider):
 
         # GPT-5 and reasoning models (o1/o3/o4) reject temperature when
         # reasoning_effort is active.  Only include it when safe.
-        if self._supports_temperature(model_name, reasoning_effort):
+        # An explicit vLLM template boolean is independent of sampling temperature.
+        template_on = bool(spec and spec.name == "vllm" and reasoning_effort == "true")
+        if self._supports_temperature(model_name, None if template_on else reasoning_effort):
             kwargs["temperature"] = temperature
 
         if spec and getattr(spec, "supports_max_completion_tokens", False):
@@ -411,7 +413,11 @@ class OpenAICompatProvider(LLMProvider):
             and effort_norm not in ("none", "low", "medium", "high")
             and (spec is None or spec.name in ("vllm", "custom"))
         )
-        if disable_local_thinking:
+        if template_on:
+            kwargs.setdefault("extra_body", {}).setdefault(
+                "chat_template_kwargs", {}
+            )["enable_thinking"] = True
+        elif disable_local_thinking:
             kwargs.setdefault("extra_body", {}).setdefault(
                 "chat_template_kwargs", {}
             )["enable_thinking"] = False

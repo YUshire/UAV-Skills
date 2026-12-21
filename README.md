@@ -1,5 +1,11 @@
 定期上传测试过的skills文档和runtime中部分计算改动，相关信息会在提交时候维护
 
+## 2026-12-21 慢速/巡航语义令牌、直接任务图容错与进近路由修复更新
+
+在 `origin/main`（`ffa38c0`，PR #21）基础上，针对 `test_74` 49 题定向评估暴露的慢速/巡航语义令牌缺失、直接任务图字段误放与混合选机冲突、上游转场进近与归属丢失及重复试跑缺乏收尾引导等问题完成全链路同步：`uav_runtime` 新增 `"slow"`（巡航速 50%）与 `"cruise"` 速度令牌并在规划/几何/编译器贯通、在 `mission_compiler.py` 新增直接任务图误放字段自动提升、互斥搜索汇合自动 `join="any"` 及显式 `uav_id` 与 `uav_filter` 混用候选池修复、在 `graph_planner.py` 补齐上游节点反向归属传播、`transit` 两段式 8 方向 `entry_side` 进近及动态 `center_from` 作业速度透传；同步更新 `mission-planning` 技能/参考文档、`chat_with_bot/retry_review.py` 熔断前工具侧收尾提示、`chat_with_bot/转换/filter_sft_clean.py` 慢速令牌审计、`nanobot-source` vLLM `--thinking true` 保留采样温度修复及 109 项全量回归测试。
+
+编号“改动／原因／影响”、全仓差异核对表、单测验证与 49 题 R1/R2 评测快照见 [本次同步说明](reviews/20261221-slow-cruise-transit-and-uav-filter-fixes.md)。
+
 ## 2026-12-18 定向组合约束能力补齐、交付复核与重复试跑保护更新
 
 在 `origin/main`（`0aa92b1`，PR #20）基础上，针对 `test_74` 定向评估暴露出的能力缺口与交付复核问题完成全链路同步：`uav_runtime` 新增 8 方向切入（含斜向 `northeast`/`northwest`/`southeast`/`southwest` 与中文别称归一化）、修复 `task_graph` 与 `groups` 同中心接近转场折叠时静默丢弃分段速度/航高的问题、新增节点级 `flight_alt` 与 `track`/`observe`/`scan` 的 `speed`/`altitude`/`max_distance_m` 支持并补齐端到端回归测试；同步更新 `AGENTS.md`、`mission-planning` 技能/参考文档、`delivery_draft.py`/`draft_renderer.py` 交付诚实度模板、客观审计 `chat_with_bot/转换/filter_sft_clean.py`（排除选机门槛误报全速并覆盖新动作参数），并在 `chat_with_bot/` 新增 `delivery_review.py`（基于实际动作与摘要证据核验）、`retry_review.py`、`review_traces.py` 及便携版 `chat_single.py` 复核/防重试集成。

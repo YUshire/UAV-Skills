@@ -3,6 +3,7 @@ import math
 from types import SimpleNamespace
 
 from uav_runtime.area_route import LocalFrame, query_area, query_partitioned_area
+from uav_runtime.budget_math import slow_speed_for_uav
 from uav_runtime.direct_path import direct_route
 
 
@@ -162,7 +163,12 @@ def cost_geometry(prepared, routes=None, work_range=None):
         uid = candidate["uav_id"]
         cand_alt = candidate.get("planning_alt", altitude)
         cand_fov = candidate_fov_deg(candidate, prepared["jobs"][0].get("fov_deg") or 89.0)
-        cand_work_speed = req_work_speed if req_work_speed is not None else candidate["planning_speed"]
+        if prepared.get("requested_work_speed_is_max"):
+            cand_work_speed = float(candidate["max_speed"])
+        elif prepared.get("requested_work_speed_is_slow"):
+            cand_work_speed = slow_speed_for_uav(candidate)
+        else:
+            cand_work_speed = req_work_speed if req_work_speed is not None else candidate["planning_speed"]
         cand_work = []
         for route, job in zip(routes, prepared["jobs"]):
             if job_path_mode(job) == "coverage":
@@ -295,7 +301,9 @@ def build_steps(prepared, ordered, origin, altitude, timeout, work_speed=None, i
                      "name": zone.get("name", job_id), "zone": zone["label"]}
         if pkind:
             operation["partition_kind"] = pkind
-        if prepared.get("requested_work_speed") is not None:
+        if (prepared.get("requested_work_speed") is not None
+                or prepared.get("requested_work_speed_is_max")
+                or prepared.get("requested_work_speed_is_slow")):
             operation["work_speed"] = w_speed
         if zone.get("entry_side"):
             operation["entry_side"] = zone["entry_side"]

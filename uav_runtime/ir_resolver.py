@@ -10,6 +10,7 @@ from typing import Any
 from .atomic.common import AtomicError, finite
 from .atomic.query import compute as query_compute, rows as query_rows
 from .atomic.selection import _payload_matches, compute as select_compute
+from .budget_math import is_cruise_speed_token, is_max_speed_token, is_slow_speed_token, slow_speed_for_uav
 from .direct_path import direct_route
 from .geodesic import vincenty_direct
 from .paths import ROOT
@@ -392,9 +393,14 @@ def filter_candidates_for_group(
                 reasons.append(msg)
         max_spd = row.get("max_speed")
         for _req_s_name, req_s in (("speed", speed), ("work_speed", work_speed)):
-            if isinstance(req_s, str) and req_s.strip().lower() in ("max", "max_speed", "full", "full_speed"):
+            if is_max_speed_token(req_s):
                 if not isinstance(max_spd, (int, float)) or float(max_spd) <= 0:
                     reasons.append("缺少有效的最大速度(max_speed)记录")
+            elif is_slow_speed_token(req_s):
+                if isinstance(max_spd, (int, float)) and slow_speed_for_uav(row) > float(max_spd) + 1e-6:
+                    reasons.append(f"慢速值{slow_speed_for_uav(row)}m/s超过最大速度{max_spd}m/s")
+            elif is_cruise_speed_token(req_s):
+                pass
             elif req_s is not None and isinstance(max_spd, (int, float)) and float(req_s) > float(max_spd) + 1e-6:
                 reasons.append(f"请求速度{req_s}m/s超过最大速度{max_spd}m/s")
         if wind_mps is not None:

@@ -15,12 +15,23 @@ class ReviewRequired(Exception):
         self.messages = messages
 
 
+def _append_tool_notice(messages, text):
+    """Attach a stop/wrap-up notice to the latest tool result without adding synthetic user/assistant turns."""
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and msg.get("role") == "tool":
+            cur = msg.get("content")
+            msg["content"] = (cur if isinstance(cur, str) else str(cur or "")) + text
+            return True
+    return False
+
+
 class RetryReview(AgentHook):
     def __init__(self):
         super().__init__(reraise=True)
         self.invalid = 0
         self.drafts = Counter()
         self.writes = 0
+        self._warned = set()
 
     async def after_iteration(self, context):
         for call, result in zip(context.tool_calls, context.tool_results):
@@ -32,11 +43,13 @@ class RetryReview(AgentHook):
             if call.name != "exec" or not PLAN.search(str(args.get("command"))):
                 continue
             self.writes = 0
+            self._warned.discard("writes")
             obj = object_from(result)
             if obj.get("status") in ("INVALID_ARGUMENT", "MISSING_PARAMETER"):
                 self.invalid += 1
             elif obj.get("status"):
                 self.invalid = 0
+                self._warned.discard("invalid")
             if obj.get("validated") is True and isinstance(obj.get("summary"), dict):
                 summary = obj["summary"]
                 people = frozenset(a["uav_id"] for s in [summary, *(summary.get("scenarios") or [])]
@@ -44,6 +57,25 @@ class RetryReview(AgentHook):
                                    if isinstance(a, dict) and isinstance(a.get("uav_id"), str))
                 if people:
                     self.drafts[people] += 1
+
+        if self.invalid >= 3 and "invalid" not in self._warned:
+            if _append_tool_notice(
+                context.messages,
+                "\n[系统提示] 已连续三次参数检查失败，继续修改或重跑将被中止；请立即停止试跑，直接基于已有结果向用户如实说明未核实项或需确认的参数。",
+            ):
+                self._warned.add("invalid")
+        if any(count >= 3 for count in self.drafts.values()) and "drafts" not in self._warned:
+            if _append_tool_notice(
+                context.messages,
+                "\n[系统提示] 同一组已反复生成三份草稿，继续修改或重跑将被中止；请立即停止试跑，直接向用户如实说明当前约束核验情况。",
+            ):
+                self._warned.add("drafts")
+        if self.writes >= 5 and "writes" not in self._warned:
+            if _append_tool_notice(
+                context.messages,
+                "\n[系统提示] 已连续写入多份请求文件且尚未调用规划工具，请立即调用 plan_mission.py 校验或直接回复用户，勿再继续重写请求文件。",
+            ):
+                self._warned.add("writes")
 
     async def before_execute_tools(self, context):
         # Let the model answer and read a final draft. Only stop another round of changes.

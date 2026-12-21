@@ -51,6 +51,7 @@ RE_TIMEOUT_SEC = re.compile(r'"(?:search_timeout|timeout_sec)"\s*:\s*([0-9]+(?:\
 RE_QUERY_DURATION = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*(小时|分钟|秒)")
 DURATION_SECONDS = {"小时": 3600, "分钟": 60, "秒": 1}
 _MAX_SPEED_TOKENS = frozenset({"max", "max_speed", "full", "full_speed"})
+_SLOW_SPEED_TOKENS = frozenset({"slow", "slow_speed", "low", "low_speed"})
 
 
 def _json_object(text: str) -> dict[str, Any] | None:
@@ -187,8 +188,13 @@ def _ir_has_fullspeed_intent(irs: list[dict[str, Any]]) -> bool:
 
 def _ir_has_slowspeed_intent(irs: list[dict[str, Any]]) -> bool:
     for d in _iter_dicts(irs):
+        sm = d.get("speed_mode")
+        if isinstance(sm, str) and sm.strip().lower() in _SLOW_SPEED_TOKENS:
+            return True
         for k in ("work_speed", "speed", "transit_speed"):
             val = d.get(k)
+            if isinstance(val, str) and val.strip().lower() in _SLOW_SPEED_TOKENS:
+                return True
             if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
                 return True
     return False

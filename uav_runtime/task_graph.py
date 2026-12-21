@@ -2,8 +2,9 @@
 from copy import deepcopy
 import re
 
+from .area_route import normalize_entry_side
 from .atomic.common import AtomicError, finite, require, required
-from .budget_math import DEFAULT_REF_ALT_M
+from .budget_math import DEFAULT_REF_ALT_M, is_cruise_speed_token, is_max_speed_token, is_slow_speed_token
 
 GEOMETRY_ACTIONS = {"search", "patrol"}
 INTERFACE_ACTIONS = {"record_start", "record_stop", "photo", "set_mode", "scan",
@@ -57,7 +58,7 @@ def validate(request):
     for key in ("speed", "work_speed"):
         if key in request and request[key] is not None:
             val = request[key]
-            if not (isinstance(val, str) and val.strip().lower() in ("max", "max_speed", "full", "full_speed")):
+            if not (is_max_speed_token(val) or is_slow_speed_token(val) or is_cruise_speed_token(val)):
                 finite(val, key, True)
     for key in ("search_timeout", "max_duration_s"):
         if key in request:
@@ -75,7 +76,7 @@ def validate(request):
         for skey in ("speed", "work_speed"):
             if item.get(skey) is not None:
                 sval = item[skey]
-                if not (isinstance(sval, str) and sval.strip().lower() in ("max", "max_speed", "full", "full_speed")):
+                if not (is_max_speed_token(sval) or is_slow_speed_token(sval) or is_cruise_speed_token(sval)):
                     finite(sval, f"node.{skey}", True)
         node = deepcopy(item)
         nid = required(node, "id")
@@ -93,9 +94,17 @@ def validate(request):
             _invalid("join须为all或any", node_id=nid)
         params = require(node.setdefault("params", {}), "params", dict)
         permitted_params = {"duration_s", "max_distance_m", "target", "targets", "mode", "description", "until_step",
-                            "lon", "lat", "longitude", "latitude", "stop_condition"}
+                            "lon", "lat", "longitude", "latitude", "stop_condition", "entry_side"}
         if set(params) - permitted_params:
+            misplaced = sorted(set(params) & {"speed", "work_speed", "flight_alt"})
+            if misplaced:
+                _invalid("speed/work_speed/flight_alt 应写在节点顶层，不要写在 params 内", node_id=nid, fields=misplaced)
             _invalid("步骤参数尚未支持，不能忽略用户要求", node_id=nid, fields=sorted(set(params) - permitted_params))
+        if "entry_side" in params and params["entry_side"] is not None:
+            try:
+                params["entry_side"] = normalize_entry_side(params["entry_side"])
+            except ValueError as exc:
+                _invalid(f"entry_side 须为八向方位: {exc}", node_id=nid)
         if "duration_s" in params:
             finite(params["duration_s"], "duration_s", True)
         if "max_distance_m" in params:

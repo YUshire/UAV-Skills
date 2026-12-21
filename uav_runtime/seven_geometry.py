@@ -10,7 +10,15 @@ import time
 import uuid
 
 from uav_runtime.atomic.common import AtomicError, digest, finite, require, required
-from uav_runtime.budget_math import DEFAULT_REF_ALT_M, effective_altitude_m
+from uav_runtime.budget_math import (
+    DEFAULT_REF_ALT_M,
+    MAX_SPEED_TOKENS as _MAX_SPEED_TOKENS,
+    effective_altitude_m,
+    is_cruise_speed_token,
+    is_max_speed_token as _is_max_speed_token,
+    is_slow_speed_token,
+    slow_speed_for_uav,
+)
 from uav_runtime.direct_path import direct_route
 from uav_runtime.planning_geometry import (GEOMETRY_MODEL, build_steps,
                                           candidate_fov_deg, cost_geometry,
@@ -41,16 +49,11 @@ def _records(rows, key, label, limit=64):
     return names
 
 
-_MAX_SPEED_TOKENS = frozenset({"max", "max_speed", "full", "full_speed"})
-
-
-def _is_max_speed_token(value):
-    return isinstance(value, str) and value.strip().lower() in _MAX_SPEED_TOKENS
-
-
 def _candidate_work_speed(prepared, candidate):
     if prepared.get("requested_work_speed_is_max"):
         return float(candidate["max_speed"])
+    if prepared.get("requested_work_speed_is_slow"):
+        return slow_speed_for_uav(candidate)
     return prepared.get("requested_work_speed") or candidate["planning_speed"]
 
 
@@ -74,12 +77,18 @@ def _prepared(request, candidate_limit=64):
     if type(return_to_home) is not bool:
         raise AtomicError("INVALID_ARGUMENT", "return_to_home 须为布尔值")
     speed = request.get("speed")
+    if is_cruise_speed_token(speed):
+        speed = None
     speed_is_max = _is_max_speed_token(speed)
-    if speed is not None and not speed_is_max:
+    speed_is_slow = is_slow_speed_token(speed)
+    if speed is not None and not (speed_is_max or speed_is_slow):
         speed = finite(speed, "speed", True)
     req_work_speed = request.get("work_speed")
+    if is_cruise_speed_token(req_work_speed):
+        req_work_speed = None
     work_speed_is_max = _is_max_speed_token(req_work_speed)
-    if req_work_speed is not None and not work_speed_is_max:
+    work_speed_is_slow = is_slow_speed_token(req_work_speed)
+    if req_work_speed is not None and not (work_speed_is_max or work_speed_is_slow):
         req_work_speed = finite(req_work_speed, "work_speed", True)
     for candidate in candidates:
         uid = candidate["uav_id"]
@@ -104,6 +113,9 @@ def _prepared(request, candidate_limit=64):
         if speed_is_max:
             candidate["planning_speed"] = float(candidate["max_speed"])
             candidate["speed_source"] = "max_speed"
+        elif speed_is_slow:
+            candidate["planning_speed"] = slow_speed_for_uav(candidate)
+            candidate["speed_source"] = "slow_speed"
         elif speed is not None:
             candidate["planning_speed"] = speed
             candidate["speed_source"] = "user"
@@ -176,8 +188,11 @@ def _prepared(request, candidate_limit=64):
         if work_speed_is_max:
             fixed_max = next((float(c["max_speed"]) for c in candidates if c["uav_id"] == job.get("fixed_uav")), None)
             job["work_speed"] = fixed_max or min(float(c["max_speed"]) for c in candidates)
+        elif work_speed_is_slow:
+            fixed_slow = next((slow_speed_for_uav(c) for c in candidates if c["uav_id"] == job.get("fixed_uav")), None)
+            job["work_speed"] = fixed_slow or min(slow_speed_for_uav(c) for c in candidates)
         else:
-            job["work_speed"] = req_work_speed or (None if speed_is_max else speed) or fixed_speed or min_planning
+            job["work_speed"] = req_work_speed or (None if (speed_is_max or speed_is_slow) else speed) or fixed_speed or min_planning
         if "search_timeout" in job:
             job["search_timeout"] = finite(job["search_timeout"], "jobs.search_timeout", True)
             if job_type != "search":
@@ -208,15 +223,21 @@ def _prepared(request, candidate_limit=64):
         job["fov_deg"] = fov
         job["search_lane_m"] = search_lane_m(altitude, fov)
     planning_speeds = [candidate["planning_speed"] for candidate in candidates]
-    work_summary = max(float(c["max_speed"]) for c in candidates) if work_speed_is_max else (req_work_speed or max(planning_speeds))
+    if work_speed_is_max:
+        work_summary = max(float(c["max_speed"]) for c in candidates)
+    elif work_speed_is_slow:
+        work_summary = max(slow_speed_for_uav(c) for c in candidates)
+    else:
+        work_summary = req_work_speed or max(planning_speeds)
     return {"candidates": candidates, "jobs": jobs, "task_type": task_type,
             "flight_alt": altitude, "altitude_explicit": altitude_explicit,
             "laps": laps, "ordered": ordered,
             "return_to_home": return_to_home,
             "speeds": {"transit": min(planning_speeds), "work": work_summary},
-            "requested_speed": None if speed_is_max else speed,
-            "requested_work_speed": None if work_speed_is_max else req_work_speed,
-            "requested_work_speed_is_max": work_speed_is_max}
+            "requested_speed": None if (speed_is_max or speed_is_slow) else speed,
+            "requested_work_speed": None if (work_speed_is_max or work_speed_is_slow) else req_work_speed,
+            "requested_work_speed_is_max": work_speed_is_max,
+            "requested_work_speed_is_slow": work_speed_is_slow}
 
 
 _SCREENING_NEAREST_LIMIT = 5
