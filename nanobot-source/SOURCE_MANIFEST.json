@@ -87,7 +87,7 @@
     "nanobot/providers/base.py": "6203f0978c44c4ac9a5d947ddb4bb12e73d41a6b6ed0201260496b3f2525e63c",
     "nanobot/providers/github_copilot_provider.py": "828344d19f0be4cffbdb277ce1a7c325799a2c92e19a7dbb2c12ce37c6fc0792",
     "nanobot/providers/openai_codex_provider.py": "ec55b6095da819be60eff812fd6a6a73de4a4480c5b9a2cda4c1c78b740163d6",
-    "nanobot/providers/openai_compat_provider.py": "4a774654cc1ca07d083be4507689ec1d1d845027390ba8f9c85d9e3cd6f0840a",
+    "nanobot/providers/openai_compat_provider.py": "7f9f69828010186be49503e6c10f3cd2c92679aa879c46afd733c2139f0f061f",
     "nanobot/providers/openai_responses/__init__.py": "52c2d4b7b6cf158e0ffe570eee9a643ab0eda734346aae72b760e39c3a60e080",
     "nanobot/providers/openai_responses/converters.py": "fef768e06cf7dece54b0a4cb44c6fc4df5dafdefbb1f5f0678c222255c1e7908",
     "nanobot/providers/openai_responses/parsing.py": "e5847ceabde4de05b1d539be714a850992b9cd17eac745d714c23702f04276da",

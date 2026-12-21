@@ -11,11 +11,12 @@ class PlanningNumbers(unittest.TestCase):
         self.assertAlmostEqual(available_time_s(6,86,25),219.6)
 
     def test_invalid_numbers(self):
-        for key in ("speed","work_speed","flight_alt"):
-            for bad in (0,-1,True,"slow",float("inf")):
-                for req in ({"groups":[{key:bad,"tasks":[{"action":"hover"}]}]},
-                            {key:bad,"nodes":[{"id":"A","action":"hover"}]}):
-                    with self.subTest(key=key,bad=bad), self.assertRaises(AtomicError) as err:
+        for key in ("speed", "work_speed", "flight_alt"):
+            bad_vals = (0, -1, True, "slow", float("inf")) if key == "flight_alt" else (0, -1, True, "fast", float("inf"))
+            for bad in bad_vals:
+                for req in ({"groups": [{key: bad, "tasks": [{"action": "hover"}]}]},
+                            {key: bad, "nodes": [{"id": "A", "action": "hover"}]}):
+                    with self.subTest(key=key, bad=bad), self.assertRaises(AtomicError) as err:
                         compile_and_plan(req)
                     self.assertEqual(err.exception.code, "INVALID_ARGUMENT")
 

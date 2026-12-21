@@ -21,7 +21,7 @@ from .atomic.common import (
     load_json,
     publish_artifact,
 )
-from .budget_math import DEFAULT_REF_ALT_M
+from .budget_math import DEFAULT_REF_ALT_M, is_cruise_speed_token, is_max_speed_token, is_slow_speed_token
 from .capability_registry import ATOMIC_OPERATORS, check_mission_capabilities
 from .draft_renderer import (
     finalize_delivery_payload,
@@ -49,14 +49,15 @@ from .seven_inputs import prepare_candidates, resolve_jobs
 
 _STATIC_ACTIONS = {"search", "patrol"}
 _MOTION_ACTIONS = {"search", "patrol", "transit", "return"}
-_MAX_SPEED_TOKENS = frozenset({"max", "max_speed", "full", "full_speed"})
-
-
 def _normalize_speed_spec(val: Any, field_name: str) -> float | str | None:
     if val is None:
         return None
-    if isinstance(val, str) and val.strip().lower() in _MAX_SPEED_TOKENS:
+    if is_max_speed_token(val):
         return "max"
+    if is_slow_speed_token(val):
+        return "slow"
+    if is_cruise_speed_token(val):
+        return "cruise"
     return finite(val, field_name, True)
 
 
@@ -64,8 +65,12 @@ def _extract_speed_with_mode(obj: dict[str, Any]) -> Any:
     if obj.get("speed") is not None:
         return obj["speed"]
     sm = obj.get("speed_mode")
-    if isinstance(sm, str) and sm.strip().lower() in _MAX_SPEED_TOKENS:
+    if is_max_speed_token(sm):
         return "max"
+    if is_slow_speed_token(sm):
+        return "slow"
+    if is_cruise_speed_token(sm):
+        return "cruise"
     return None
 
 
@@ -133,8 +138,10 @@ def _normalize_ir_to_groups(ir: dict[str, Any]) -> tuple[str, list[dict[str, Any
 
         # Lift unambiguous task-level speed_mode/flight_alt/work_speed/speed so models putting them on tasks are not silently ignored.
         for t in tasks_copy:
-            if isinstance(t, dict) and t.get("speed") is None and _extract_speed_with_mode(t) == "max":
-                t["speed"] = "max"
+            if isinstance(t, dict) and t.get("speed") is None:
+                sm = _extract_speed_with_mode(t)
+                if sm in ("max", "slow", "cruise"):
+                    t["speed"] = sm
         if g_alt is None:
             task_alts = [t["flight_alt"] for t in tasks_copy if isinstance(t, dict) and t.get("flight_alt") is not None]
             if task_alts and len({float(a) for a in task_alts if isinstance(a, (int, float))}) == 1 and len(task_alts) == sum(1 for a in task_alts if isinstance(a, (int, float))):
@@ -228,9 +235,9 @@ def _run_static_pipeline_for_group(
     if group.get("return_to_home") is not None:
         cost_req["return_to_home"] = bool(group["return_to_home"])
     if group.get("speed") is not None:
-        cost_req["speed"] = "max" if group["speed"] == "max" else float(group["speed"])
+        cost_req["speed"] = group["speed"] if group["speed"] in ("max", "slow", "cruise") else float(group["speed"])
     if group.get("work_speed") is not None:
-        cost_req["work_speed"] = "max" if group["work_speed"] == "max" else float(group["work_speed"])
+        cost_req["work_speed"] = group["work_speed"] if group["work_speed"] in ("max", "slow", "cruise") else float(group["work_speed"])
     costs_res = geometry_compute(cost_req)
 
     constraints = deepcopy(costs_res["constraints"])
@@ -334,7 +341,7 @@ def _compile_groups_to_graph(
             else:
                 params = dict(task.get("params") or {})
                 for k in ("target", "targets", "description", "duration_s", "max_distance_m", "mode", "stop_condition",
-                          "until_step", "lon", "lat", "longitude", "latitude"):
+                          "until_step", "lon", "lat", "longitude", "latitude", "entry_side"):
                     if task.get(k) is not None and k not in params:
                         params[k] = task[k]
                 if action == "transit" and task.get("center_lon") is not None and task.get("center_lat") is not None:
@@ -432,12 +439,17 @@ def _normalize_direct_nodes(ir: dict[str, Any]) -> None:
         if not isinstance(params, dict):
             params = {}
             node["params"] = params
+        for k in ("speed", "work_speed", "flight_alt"):
+            if k in params:
+                node.setdefault(k, params.pop(k))
+        if "description" in node:
+            params.setdefault("description", node.pop("description"))
         if action in _STATIC_ACTIONS:
             job = node.get("job")
             if not isinstance(job, dict):
                 job = {}
                 node["job"] = job
-            for k in _NODE_GEOM_KEYS:
+            for k in (*_NODE_GEOM_KEYS, "center_from"):
                 if k in node:
                     job.setdefault(k, node.pop(k))
             if "targets" in node:
@@ -456,6 +468,12 @@ def _normalize_direct_nodes(ir: dict[str, Any]) -> None:
                     params["lon"] = job["center_lon"]
                 if job.get("center_lat") is not None and params.get("lat") is None:
                     params["lat"] = job["center_lat"]
+                if job.get("entry_side") and not params.get("entry_side"):
+                    params["entry_side"] = job["entry_side"]
+            if action == "transit" and "entry_side" in node:
+                es = node.pop("entry_side")
+                if es is not None and not params.get("entry_side"):
+                    params["entry_side"] = es
             if "place" in node:
                 pl = node.pop("place")
                 if pl and not params.get("target"):
@@ -472,6 +490,57 @@ def _normalize_direct_nodes(ir: dict[str, Any]) -> None:
                 clat = node.pop("center_lat")
                 if clat is not None and params.get("lat") is None:
                     params["lat"] = clat
+
+    # Auto-infer join="any" only when join is omitted and mutually exclusive search events converge on the node.
+    raw_edges = ir.get("edges")
+    if isinstance(raw_edges, list) and raw_edges:
+        incoming: dict[str, list[dict[str, Any]]] = {}
+        for e in raw_edges:
+            if isinstance(e, dict) and isinstance(e.get("from"), str) and isinstance(e.get("to"), str):
+                incoming.setdefault(e["to"], []).append(e)
+
+        def _ancestor_event_guards(nid: str, seen: set[str] | None = None) -> set[tuple[str, str]]:
+            seen = set() if seen is None else seen
+            if nid in seen:
+                return set()
+            seen.add(nid)
+            guards: set[tuple[str, str]] = set()
+            for edge in incoming.get(nid, []):
+                src = edge["from"]
+                ev = edge.get("on", "completed")
+                if ev in ("found", "not_found", "timeout"):
+                    guards.add((src, ev))
+                guards.update(_ancestor_event_guards(src, seen))
+            return guards
+
+        for node in raw_nodes:
+            if not isinstance(node, dict) or "join" in node:
+                continue
+            nid = node.get("id")
+            inc = incoming.get(nid, []) if isinstance(nid, str) else []
+            if len(inc) < 2:
+                continue
+            per_branch_guards: list[dict[str, set[str]]] = []
+            for edge in inc:
+                bg: dict[str, set[str]] = {}
+                ev = edge.get("on", "completed")
+                if ev in ("found", "not_found", "timeout"):
+                    bg.setdefault(edge["from"], set()).add(ev)
+                for src, gev in _ancestor_event_guards(edge["from"]):
+                    bg.setdefault(src, set()).add(gev)
+                per_branch_guards.append(bg)
+            # If two incoming branches require different exclusive events from the same search node, join="all" is impossible.
+            has_mutex = False
+            for i in range(len(per_branch_guards)):
+                for j in range(i + 1, len(per_branch_guards)):
+                    common = set(per_branch_guards[i]) & set(per_branch_guards[j])
+                    if any(per_branch_guards[i][s] != per_branch_guards[j][s] for s in common):
+                        has_mutex = True
+                        break
+                if has_mutex:
+                    break
+            if has_mutex:
+                node["join"] = "any"
 
 
 def _prefix_place_corrections(draft: str, corrections: list[dict[str, str]]) -> str:
@@ -520,13 +589,17 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
     ir_kind, groups = _normalize_ir_to_groups(ir_work)
     # Validate effective group/task/node speed & numeric values before fleet comparisons and graph merging.
     if ir_kind == "graph":
-        if ir_work.get("speed") is None and _extract_speed_with_mode(ir_work) == "max":
-            ir_work["speed"] = "max"
+        if ir_work.get("speed") is None:
+            sm = _extract_speed_with_mode(ir_work)
+            if sm in ("max", "slow", "cruise"):
+                ir_work["speed"] = sm
         ir_work.pop("speed_mode", None)
         for node in ir_work.get("nodes") or []:
             if isinstance(node, dict):
-                if node.get("speed") is None and _extract_speed_with_mode(node) == "max":
-                    node["speed"] = "max"
+                if node.get("speed") is None:
+                    sm = _extract_speed_with_mode(node)
+                    if sm in ("max", "slow", "cruise"):
+                        node["speed"] = sm
                 node.pop("speed_mode", None)
                 for skey in ("speed", "work_speed"):
                     if node.get(skey) is not None:
@@ -1016,9 +1089,27 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
             "exclude_uavs", "payload", "constraints", "solver_options", "max_duration_s",
             "runtime_bindings", "observed_events", "return_to_home",
         }}
+        g_nodes = tg_req.get("nodes") or []
+        explicit_node_uavs: list[str] = []
+        unnamed_node_objs: list[dict[str, Any]] = []
+        for n in g_nodes:
+            if not isinstance(n, dict):
+                continue
+            if n.get("uav_id"):
+                uid = normalize_uav_id(n["uav_id"])
+                n["uav_id"] = uid
+                if uid not in explicit_node_uavs:
+                    explicit_node_uavs.append(uid)
+            elif n.get("id"):
+                unnamed_node_objs.append(n)
+
         if request.get("uav_filter"):
+            # Prefer target center from unnamed nodes when mixing explicit UAVs with a filtered UAV.
+            center_sources = unnamed_node_objs if (explicit_node_uavs and unnamed_node_objs) else g_nodes
             first_center = None
-            for n in tg_req.get("nodes") or []:
+            for n in (*center_sources, *g_nodes):
+                if not isinstance(n, dict):
+                    continue
                 j = n.get("job") or {}
                 if j.get("center_lon") is not None and j.get("center_lat") is not None:
                     first_center = (float(j["center_lon"]), float(j["center_lat"]))
@@ -1026,16 +1117,24 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
                 if j.get("place") and j["place"] in used_places:
                     first_center = _place_center_coords(used_places[j["place"]])
                     break
-            g_nodes = tg_req.get("nodes") or []
-            num_spds = [s for s in (tg_req.get("speed"), *(n.get("speed") for n in g_nodes)) if isinstance(s, (int, float))]
-            num_wspds = [s for s in (tg_req.get("work_speed"), *(n.get("work_speed") for n in g_nodes)) if isinstance(s, (int, float))]
-            num_alts = [float(a) for a in (tg_req.get("flight_alt"), *(n.get("flight_alt") for n in g_nodes)) if isinstance(a, (int, float))]
+                p = n.get("params") or {}
+                if p.get("lon") is not None and p.get("lat") is not None:
+                    first_center = (float(p["lon"]), float(p["lat"]))
+                    break
+                if p.get("target") and p["target"] in used_places:
+                    first_center = _place_center_coords(used_places[p["target"]])
+                    break
+            scope_nodes = unnamed_node_objs if (explicit_node_uavs and unnamed_node_objs) else g_nodes
+            num_spds = [s for s in (tg_req.get("speed"), *(n.get("speed") for n in scope_nodes)) if isinstance(s, (int, float))]
+            num_wspds = [s for s in (tg_req.get("work_speed"), *(n.get("work_speed") for n in scope_nodes)) if isinstance(s, (int, float))]
+            num_alts = [float(a) for a in (tg_req.get("flight_alt"), *(n.get("flight_alt") for n in scope_nodes)) if isinstance(a, (int, float))]
+            filter_excl = (top_excl | set(explicit_node_uavs)) if (explicit_node_uavs and unnamed_node_objs) else top_excl
             cands, diag = _filter_candidates_for_group(
                 fleet, request["uav_filter"], env,
                 max(num_alts) if num_alts else tg_req.get("flight_alt"),
                 max(num_spds) if num_spds else tg_req.get("speed"),
                 max(num_wspds) if num_wspds else tg_req.get("work_speed"),
-                first_center, top_excl,
+                first_center, filter_excl,
             )
             if not cands:
                 msg = "没有符合筛选与物理/环境约束的可用无人机。" + (" " + " ".join(diag["notes"]) if diag["notes"] else "")
@@ -1049,20 +1148,39 @@ def compile_and_plan(request: dict[str, Any]) -> dict[str, Any]:
             prefer_spec = request["uav_filter"].get("prefer")
             sorted_cands = _sort_candidates_by_prefer(cands, prefer_spec, first_center is not None)
             req_n = int((tg_req.get("constraints") or {}).get("required_drones") or 1)
-            # Honor prefer ranking before letting graph_compute optimize pure flight distance
-            if prefer_spec and len(sorted_cands) > req_n:
-                tg_req["uav_ids"] = [c["uav_id"] for c in sorted_cands[:req_n]]
+            if explicit_node_uavs and unnamed_node_objs:
+                # Mixed graph: keep explicit node UAVs in uav_ids and restrict unnamed nodes to filtered candidates.
+                unnamed_has_geom = any(n.get("action") in _STATIC_ACTIONS for n in unnamed_node_objs)
+                filtered_uids = [c["uav_id"] for c in sorted_cands[:15]]
+                if not unnamed_has_geom:
+                    # Pure interface/transit unnamed nodes (e.g. relay standby/observe) need a concrete bound executor.
+                    chosen_uid = filtered_uids[0]
+                    for n in unnamed_node_objs:
+                        n["uav_id"] = chosen_uid
+                    tg_req["uav_ids"] = list(dict.fromkeys([*explicit_node_uavs, chosen_uid]))
+                else:
+                    tg_req["uav_ids"] = list(dict.fromkeys([*explicit_node_uavs, *filtered_uids]))
+                    allowed_map = tg_req.setdefault("constraints", {}).setdefault("allowed_assignments", {})
+                    for n in unnamed_node_objs:
+                        if n.get("action") in _STATIC_ACTIONS:
+                            allowed_map.setdefault(n["id"], filtered_uids)
+                tg_raw = graph_compute(tg_req)
+                tg_sum = tg_raw.pop("_summary", {})
+            elif prefer_spec and len(sorted_cands) > req_n:
+                tg_req["uav_ids"] = list(dict.fromkeys([*explicit_node_uavs, *(c["uav_id"] for c in sorted_cands[:req_n])]))
                 tg_raw = graph_compute(tg_req)
                 tg_sum = tg_raw.pop("_summary", {})
                 if tg_sum.get("planning_status") == "INFEASIBLE":
-                    tg_req["uav_ids"] = [c["uav_id"] for c in sorted_cands[:15]]
+                    tg_req["uav_ids"] = list(dict.fromkeys([*explicit_node_uavs, *(c["uav_id"] for c in sorted_cands[:15])]))
                     tg_raw = graph_compute(tg_req)
                     tg_sum = tg_raw.pop("_summary", {})
             else:
-                tg_req["uav_ids"] = [c["uav_id"] for c in sorted_cands[:15]]
+                tg_req["uav_ids"] = list(dict.fromkeys([*explicit_node_uavs, *(c["uav_id"] for c in sorted_cands[:15])]))
                 tg_raw = graph_compute(tg_req)
                 tg_sum = tg_raw.pop("_summary", {})
         else:
+            if explicit_node_uavs and tg_req.get("uav_ids"):
+                tg_req["uav_ids"] = list(dict.fromkeys([*(normalize_uav_id(u) for u in tg_req["uav_ids"]), *explicit_node_uavs]))
             tg_raw = graph_compute(tg_req)
             tg_sum = tg_raw.pop("_summary", {})
 

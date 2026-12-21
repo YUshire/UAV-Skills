@@ -14,12 +14,22 @@ import re
 import sys
 import threading
 
+from .area_route import normalize_entry_side
 from .atomic.common import AtomicError, finite, require
-from .budget_math import DEFAULT_REF_ALT_M
+from .budget_math import (
+    DEFAULT_REF_ALT_M,
+    MAX_SPEED_TOKENS as _MAX_SPEED_TOKENS,
+    cruise_speed_for_uav,
+    is_cruise_speed_token,
+    is_max_speed_token as _is_max_speed_token,
+    is_slow_speed_token,
+    slow_speed_for_uav,
+)
 from .delivery_draft import render_batch_graph_draft, render_graph_draft
 from .atomic.query import compute as query
 from .atomic.allocation import compute as allocate
 from .direct_path import direct_route
+from .geodesic import vincenty_direct
 from .mission import constraints_for
 from .mission_models import digest
 from .planning_geometry import (candidate_fov_deg, job_path_mode,
@@ -238,6 +248,34 @@ def _max_requested_alt(request, graph):
     return max(alts) if alts else None
 
 
+_ENTRY_SIDE_BEARINGS = {
+    "north": 0.0, "northeast": 45.0, "east": 90.0, "southeast": 135.0,
+    "south": 180.0, "southwest": 225.0, "west": 270.0, "northwest": 315.0,
+}
+
+
+def _transit_route(start, dest, altitude, entry_side=None, points=None):
+    """Build direct transit leg, or a 2-leg approach entering dest from the requested 8-way compass side."""
+    if not entry_side:
+        return direct_route(start, dest, altitude) if points is None else direct_route(start, dest, altitude, points=points)
+    es = normalize_entry_side(entry_side)
+    direct = direct_route(start, dest, altitude, points=0)
+    d0 = direct["one_way_distance"]
+    if d0 <= 5.0:
+        return direct_route(start, dest, altitude) if points is None else direct
+    approach_m = min(50.0, max(10.0, d0 * 0.2))
+    pre_entry = vincenty_direct(dest[0], dest[1], _ENTRY_SIDE_BEARINGS[es], approach_m)
+    leg1 = direct_route(start, pre_entry, altitude) if points is None else direct_route(start, pre_entry, altitude, points=points)
+    leg2 = direct_route(pre_entry, dest, altitude) if points is None else direct_route(pre_entry, dest, altitude, points=points)
+    out = {
+        "one_way_distance": leg1["one_way_distance"] + leg2["one_way_distance"],
+        "pre_entry": pre_entry,
+    }
+    if points is None:
+        out["go_waypoints"] = leg1["go_waypoints"] + leg2["go_waypoints"][1:]
+    return out
+
+
 def _is_redundant_approach_transit(nids, idx, nodes, bindings, places):
     """True when a transit node merely flies to the center of the immediately following geometry job."""
     if idx + 1 >= len(nids):
@@ -245,6 +283,10 @@ def _is_redundant_approach_transit(nids, idx, nodes, bindings, places):
     cur = nodes[nids[idx]]
     nxt = nodes[nids[idx + 1]]
     if cur["action"] != "transit" or nxt["action"] not in GEOMETRY_ACTIONS:
+        return False
+    cur_es = (cur.get("params") or {}).get("entry_side")
+    nxt_es = (nxt.get("job") or {}).get("entry_side")
+    if cur_es and cur_es != nxt_es:
         return False
     dest = _resolve_transit_dest(cur, places)
     if dest is None:
@@ -267,19 +309,16 @@ def _is_redundant_approach_transit(nids, idx, nodes, bindings, places):
     return False
 
 
-_MAX_SPEED_TOKENS = frozenset({"max", "max_speed", "full", "full_speed"})
-
-
-def _is_max_speed_token(val):
-    return isinstance(val, str) and val.strip().lower() in _MAX_SPEED_TOKENS
-
-
 def _resolve_speed_for_uav(val, rec):
     if val is None:
         return None
     if _is_max_speed_token(val):
         ms = rec.get("max_speed")
         return round(float(ms), 3) if isinstance(ms, (int, float)) and ms > 0 else None
+    if is_slow_speed_token(val):
+        return slow_speed_for_uav(rec)
+    if is_cruise_speed_token(val):
+        return cruise_speed_for_uav(rec)
     return round(float(val), 3)
 
 
@@ -416,12 +455,14 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                 did_return = False
                 dest = _resolve_transit_dest(node, places)
                 if dest is not None and current_pos is not None:
-                    leg = direct_route(current_pos, dest, node_alt)
+                    leg = _transit_route(current_pos, dest, node_alt, entry_side=params.get("entry_side"))
                     total_range_m += leg["one_way_distance"]
                     if leg_speed:
                         total_time_s += leg["one_way_distance"] / leg_speed
                     if origin is not None:
                         max_point_dist_m = max(max_point_dist_m, direct_route(origin, dest, node_alt, points=0)["one_way_distance"])
+                        if leg.get("pre_entry") is not None:
+                            max_point_dist_m = max(max_point_dist_m, direct_route(origin, leg["pre_entry"], node_alt, points=0)["one_way_distance"])
                     add("follow_path", {"waypoints": _compact_waypoints(leg["go_waypoints"]), "skip_unreachable": False},
                         cmd_speed=leg_speed,
                         fc_params={"waypoints": leg["go_waypoints"], "skip_unreachable": False})
@@ -529,10 +570,12 @@ def _synthesize_scenario_actions(request, graph, variant, plan, geometry_actions
                             current_pos = lon_lat(route["waypoints"][-1])
                     except Exception:
                         all_legs_resolved = False
-                        add("fuel_explore" if kind == "search" else "patrol_move", {"job_id": nid, "job": job})
+                        w_speed = node_work_speed or node_speed or work_speed or speed
+                        add("fuel_explore" if kind == "search" else "patrol_move", {"job_id": nid, "job": job}, cmd_speed=w_speed)
                 else:
                     all_legs_resolved = False
-                    add("fuel_explore" if kind == "search" else "patrol_move", {"job_id": nid, "job": job})
+                    w_speed = node_work_speed or node_speed or work_speed or speed
+                    add("fuel_explore" if kind == "search" else "patrol_move", {"job_id": nid, "job": job}, cmd_speed=w_speed)
             elif kind in ("hover", "wait"):
                 pending_approach_speed = None
                 pending_approach_alt = None
@@ -916,12 +959,29 @@ def _actors(graph, active, plan, request=None):
                 actors[nid].append(row["uav_id"])
     # Infer interface executor only when unique. An unresolved cross-UAV
     # executor must never silently inherit an arbitrary aircraft.
+    allowed_map = (request or {}).get("constraints", {}).get("allowed_assignments") or {}
     for nid in active:
         if actors[nid]:
             continue
         parents = {uid for e in graph["incoming"][nid] for uid in actors.get(e["from"], [])}
         if len(parents) == 1:
-            actors[nid] = sorted(parents)
+            uid = next(iter(parents))
+            if nid not in allowed_map or uid in allowed_map[nid]:
+                actors[nid] = [uid]
+    # Backward propagation for upstream unassigned interface nodes (e.g. transit -> hover/report -> search
+    # under uav_filter where the solver only assigns the geometry node).
+    outgoing = {nid: [] for nid in active}
+    for e in graph["edges"]:
+        if e["from"] in outgoing and e["to"] in outgoing:
+            outgoing[e["from"]].append(e["to"])
+    for nid in reversed(active):
+        if actors[nid]:
+            continue
+        children = {uid for child in outgoing[nid] for uid in actors.get(child, [])}
+        if len(children) == 1:
+            uid = next(iter(children))
+            if nid not in allowed_map or uid in allowed_map[nid]:
+                actors[nid] = [uid]
     # Single-aircraft mission propagation (e.g. transit -> report -> patrol with required_drones=1):
     # if the entire active scenario has exactly one resolved aircraft and no competing executors,
     # bind upstream/unassigned interface steps to that same aircraft.
@@ -1016,7 +1076,8 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
                     prev_pos = transit_pos.get(uid, origin)
                     u_speed = _resolve_speed_for_uav(node.get("speed"), rec) or _resolve_speed_for_uav(request.get("speed"), rec) or rec.get("planning_speed") or rec.get("cruise_speed")
                     if dest is not None and prev_pos is not None and u_speed:
-                        leg_m = direct_route(prev_pos, dest, base_alt, points=0)["one_way_distance"]
+                        t_leg = _transit_route(prev_pos, dest, base_alt, entry_side=node["params"].get("entry_side"), points=0)
+                        leg_m = t_leg["one_way_distance"]
                         duration = leg_m / float(u_speed)
                         transit_pos[uid] = dest
                         if uid not in rows:
@@ -1025,6 +1086,9 @@ def _timing(request, graph, variant, plan, fleet, pending, places_cache=None):
                             if origin is not None:
                                 d0 = direct_route(origin, dest, base_alt, points=0)["one_way_distance"]
                                 transit_max_dist[uid] = max(transit_max_dist.get(uid, 0.0), d0)
+                                if t_leg.get("pre_entry") is not None:
+                                    d1 = direct_route(origin, t_leg["pre_entry"], base_alt, points=0)["one_way_distance"]
+                                    transit_max_dist[uid] = max(transit_max_dist.get(uid, 0.0), d1)
                             transit_all_known.setdefault(uid, True)
                     else:
                         if uid not in rows:
@@ -1241,6 +1305,12 @@ def _reply(graph, variants, state, request):
             if kind == "search":
                 details.append(f"搜索时限{job.get('search_timeout', request.get('search_timeout', 1200)):g}秒")
         params = node["params"]
+        if params.get("entry_side"):
+            side_cn = {
+                "south": "南", "north": "北", "east": "东", "west": "西",
+                "northeast": "东北", "southeast": "东南", "northwest": "西北", "southwest": "西南",
+            }.get(params["entry_side"], params["entry_side"])
+            details.append(f"从{side_cn}侧切入")
         for key in ("mode", "description", "targets", "target"):
             if key in params:
                 value = params[key]
@@ -1255,9 +1325,23 @@ def _reply(graph, variants, state, request):
         if node.get("flight_alt") is not None:
             details.append(f"航高{float(node['flight_alt']):g}米")
         if node.get("speed") is not None:
-            details.append("全速" if _is_max_speed_token(node["speed"]) else f"速度{float(node['speed']):g}米/秒")
+            if _is_max_speed_token(node["speed"]):
+                details.append("全速")
+            elif is_slow_speed_token(node["speed"]):
+                details.append("慢速（巡航速50%）")
+            elif is_cruise_speed_token(node["speed"]):
+                details.append("巡航速度")
+            else:
+                details.append(f"速度{float(node['speed']):g}米/秒")
         if node.get("work_speed") is not None:
-            details.append("全速作业" if _is_max_speed_token(node["work_speed"]) else f"作业速度{float(node['work_speed']):g}米/秒")
+            if _is_max_speed_token(node["work_speed"]):
+                details.append("全速作业")
+            elif is_slow_speed_token(node["work_speed"]):
+                details.append("慢速作业（巡航速50%）")
+            elif is_cruise_speed_token(node["work_speed"]):
+                details.append("巡航速度作业")
+            else:
+                details.append(f"作业速度{float(node['work_speed']):g}米/秒")
         if "duration_s" in params:
             details.append(f"持续{params['duration_s']:g}秒")
         if "max_distance_m" in params:
@@ -1273,6 +1357,10 @@ def _reply(graph, variants, state, request):
     if "speed" in request and request["speed"] is not None:
         if _is_max_speed_token(request["speed"]):
             lines.append("按逐机最大速度（全速）规划。")
+        elif is_slow_speed_token(request["speed"]):
+            lines.append("按逐机慢速（巡航速度50%）规划。")
+        elif is_cruise_speed_token(request["speed"]):
+            lines.append("按逐机巡航速度规划。")
         else:
             lines.append(f"指定速度{request['speed']:g}米/秒，按机型上限核验。")
     else:

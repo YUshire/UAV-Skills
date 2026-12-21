@@ -792,6 +792,205 @@ class TestV2MissionCompiler(unittest.TestCase):
         self.assertEqual(trk_act["params"]["duration_s"], 180)
         self.assertEqual(trk_act["params"]["max_distance_m"], 2000)
 
+    def test_slow_speed_token_and_node_param_lifting(self):
+        from uav_runtime.atomic.common import AtomicError
+        from uav_runtime.budget_math import slow_speed_for_uav
+        from uav_runtime.ir_resolver import load_full_fleet
+        from uav_runtime.task_graph import validate as validate_graph
+
+        fleet = {r["uav_id"]: r for r in load_full_fleet()}
+        expected_slow_129 = slow_speed_for_uav(fleet["UAV-129"])
+        expected_slow_016 = slow_speed_for_uav(fleet["UAV-016"])
+        expected_slow_162 = slow_speed_for_uav(fleet["UAV-162"])
+        self.assertLess(expected_slow_129, float(fleet["UAV-129"]["cruise_speed"]))
+        self.assertLess(expected_slow_016, float(fleet["UAV-016"]["cruise_speed"]))
+
+        # 1. Static pipeline with speed="slow"
+        r_static_slow = self._track(compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "speed": "slow",
+                "uav_filter": {"uav_ids": ["UAV-129"]},
+                "tasks": [{"action": "patrol", "place": "金门金宁野战防御阵地", "shape": "circle", "radius": 30, "path_mode": "boundary", "laps": 1}],
+            }]
+        }))
+        self.assertEqual(r_static_slow["status"], "OK")
+        self.assertAlmostEqual(r_static_slow["summary"]["participants"][0]["speed"], expected_slow_129, places=2)
+
+        # 2. Static pipeline with speed="max", work_speed="slow"
+        r_static_mix = self._track(compile_and_plan({
+            "groups": [{
+                "group_id": "G1",
+                "speed": "max",
+                "work_speed": "slow",
+                "uav_filter": {"uav_ids": ["UAV-129"]},
+                "tasks": [{"action": "patrol", "place": "金门金宁野战防御阵地", "shape": "circle", "radius": 30, "path_mode": "boundary", "laps": 1}],
+            }]
+        }))
+        self.assertEqual(r_static_mix["status"], "OK")
+        acts_mix = r_static_mix["summary"]["participants"][0]["actions"]
+        fp_mix = [a["params"]["speed"] for a in acts_mix if a["cmd"] == "follow_path"]
+        pm_mix = [a["params"]["speed"] for a in acts_mix if a["cmd"] == "patrol_move"]
+        self.assertAlmostEqual(fp_mix[0], float(fleet["UAV-129"]["max_speed"]), places=2)
+        self.assertAlmostEqual(pm_mix[0], expected_slow_129, places=2)
+
+        # 3. Direct task_graph with transit(speed="max") + search(work_speed="slow") + track(speed="slow")
+        r_tg_slow = self._track(compile_and_plan({
+            "uav_filter": {"uav_ids": ["UAV-016"]},
+            "nodes": [
+                {"id": "M1", "action": "transit", "speed": "max", "params": {"target": "淡水河口反登陆野战阵地"}},
+                {
+                    "id": "S1", "action": "search", "work_speed": "slow",
+                    "job": {"place": "淡水河口反登陆野战阵地", "shape": "circle", "radius": 175, "path_mode": "boundary", "entry_side": "northeast", "direction": "cw", "laps": 1},
+                    "params": {"targets": ["油罐车"]},
+                },
+                {
+                    "id": "K1", "action": "track", "speed": "slow",
+                    "params": {"target": "油罐车", "duration_s": 120},
+                },
+            ],
+            "edges": [{"from": "M1", "to": "S1", "on": "completed"}, {"from": "S1", "to": "K1", "on": "found"}],
+        }))
+        self.assertEqual(r_tg_slow["status"], "OK")
+        self.assertTrue(r_tg_slow["validated"])
+        self.assertIn("慢速", r_tg_slow["summary"]["reply"])
+        art_tg = json.loads(Path(r_tg_slow["artifact_file"]).read_text(encoding="utf-8"))
+        found_sc = next(sc for sc in art_tg["data"]["scenarios"] if sc.get("events", {}).get("S1") == "found")
+        acts_tg = found_sc["synthesized_actions"]["UAV-016"]["actions"]
+        self.assertAlmostEqual(next(a["params"]["speed"] for a in acts_tg if a["cmd"] == "follow_path"), float(fleet["UAV-016"]["max_speed"]), places=2)
+        self.assertAlmostEqual(next(a["params"]["speed"] for a in acts_tg if a["cmd"] == "patrol_move"), expected_slow_016, places=2)
+        self.assertAlmostEqual(next(a["params"]["speed"] for a in acts_tg if a["cmd"] == "track"), expected_slow_016, places=2)
+
+        # 4. Misplaced node params.{work_speed,flight_alt} and top-level description are lifted cleanly via compile_and_plan
+        r_lift = self._track(compile_and_plan({
+            "uav_filter": {"uav_ids": ["UAV-162"]},
+            "nodes": [
+                {
+                    "id": "S1", "action": "search", "description": "慢速边界搜索",
+                    "job": {"place": "新北深坑军事通信中继站", "offset": {"direction": "正东", "distance_m": 59}, "shape": "circle", "radius": 25, "path_mode": "boundary", "laps": 1},
+                    "params": {"targets": ["油罐车"], "work_speed": "slow", "flight_alt": 60},
+                },
+            ],
+        }))
+        self.assertEqual(r_lift["status"], "OK")
+        self.assertTrue(r_lift["validated"])
+        art_lift = json.loads(Path(r_lift["artifact_file"]).read_text(encoding="utf-8"))
+        synth_lift = art_lift["data"]["scenarios"][0]["synthesized_actions"]["UAV-162"]
+        pm_lift = next(a for a in synth_lift["actions"] if a["cmd"] == "patrol_move")
+        self.assertAlmostEqual(pm_lift["params"]["speed"], expected_slow_162, places=2)
+        self.assertAlmostEqual(pm_lift["params"]["waypoints"]["first"]["altitude"], 60.0, places=2)
+        self.assertAlmostEqual(pm_lift["params"]["waypoints"]["last"]["altitude"], 60.0, places=2)
+        self.assertIn("航高60米", r_lift["summary"]["reply"])
+
+        # 5. Direct task_graph.validate gives explicit misplaced-field hint and still rejects unknown params
+        with self.assertRaises(AtomicError) as ctx_misplaced:
+            validate_graph({"nodes": [{"id": "K1", "action": "track", "params": {"work_speed": "slow"}}]})
+        self.assertEqual(ctx_misplaced.exception.code, "INVALID_ARGUMENT")
+        self.assertIn("节点顶层", str(ctx_misplaced.exception))
+        with self.assertRaises(AtomicError) as ctx_unknown:
+            validate_graph({"nodes": [{"id": "K1", "action": "track", "params": {"custom_speed": 100}}]})
+        self.assertEqual(ctx_unknown.exception.code, "INVALID_ARGUMENT")
+
+    def test_upstream_transit_approach_mixed_uav_filter_mutex_join_and_unbound_speed(self):
+        from uav_runtime.budget_math import slow_speed_for_uav
+        from uav_runtime.ir_resolver import load_full_fleet
+
+        fleet = {r["uav_id"]: r for r in load_full_fleet()}
+
+        # 1. Upstream transit(speed="max", entry_side="northeast") -> hover -> search -> track(speed="slow") under uav_filter
+        r_up = self._track(compile_and_plan({
+            "uav_filter": {"where": {"max_wind_speed": {"min": 15}}},
+            "nodes": [
+                {"id": "F1", "action": "transit", "place": "新北深坑军事通信中继站",
+                 "offset": {"direction": "东南", "distance_m": 87}, "entry_side": "northeast", "speed": "max"},
+                {"id": "H1", "action": "hover", "params": {"description": "就位后原地悬停"}},
+                {"id": "S1", "action": "search",
+                 "job": {"place": "新北深坑军事通信中继站", "offset": {"direction": "正东", "distance_m": 63},
+                         "shape": "rectangle", "length": 93, "width": 50, "path_mode": "coverage", "entry_side": "west"},
+                 "params": {"targets": ["燃烧的装甲车"]}},
+                {"id": "K1", "action": "track", "flight_alt": 50, "speed": "slow",
+                 "params": {"target": "燃烧的装甲车", "duration_s": 240, "max_distance_m": 2000}},
+            ],
+            "edges": [
+                {"from": "F1", "to": "H1", "on": "completed"},
+                {"from": "H1", "to": "S1", "on": "completed"},
+                {"from": "S1", "to": "K1", "on": "found"},
+            ],
+        }))
+        self.assertEqual(r_up["status"], "OK")
+        self.assertTrue(r_up["validated"])
+        self.assertIn("从东北侧切入", r_up["summary"]["reply"])
+        art_up = json.loads(Path(r_up["artifact_file"]).read_text(encoding="utf-8"))
+        found_up = next(sc for sc in art_up["data"]["scenarios"] if sc.get("events", {}).get("S1") == "found")
+        uid_up = next(iter(found_up["synthesized_actions"]))
+        acts_up = found_up["synthesized_actions"][uid_up]["actions"]
+        cmds_up = [a["cmd"] for a in acts_up]
+        self.assertIn("hover", cmds_up)
+        fps_up = [a for a in acts_up if a["cmd"] == "follow_path"]
+        self.assertGreaterEqual(len(fps_up), 2)
+        self.assertAlmostEqual(fps_up[0]["params"]["speed"], float(fleet[uid_up]["max_speed"]), places=2)
+        self.assertGreaterEqual(fps_up[0]["params"]["waypoints"]["count"], 3)
+
+        # 2. Mixed explicit UAV-016 + uav_filter for unnamed relay transit(slow, southwest) -> observe + mutex join
+        r_mix = self._track(compile_and_plan({
+            "uav_filter": {"exclude_uavs": ["UAV-016"], "where": {"max_wind_speed": {"min": 13}}},
+            "return_to_home": False,
+            "nodes": [
+                {"id": "M1", "uav_id": "UAV-016", "action": "transit", "place": "淡水河口反登陆野战阵地", "speed": "max"},
+                {"id": "S1", "uav_id": "UAV-016", "action": "search",
+                 "job": {"place": "淡水河口反登陆野战阵地", "shape": "rectangle", "length": 500, "width": 350,
+                         "path_mode": "coverage", "entry_side": "west"},
+                 "params": {"targets": ["燃烧的装甲车"]}},
+                {"id": "R1", "uav_id": "UAV-016", "action": "report", "params": {"target": "燃烧的装甲车坐标"}},
+                {"id": "RT", "uav_id": "UAV-016", "action": "return"},
+                {"id": "M2", "action": "transit", "place": "淡水河口反登陆野战阵地", "speed": "slow", "entry_side": "southwest"},
+                {"id": "H2", "action": "observe", "params": {"target": "燃烧的装甲车", "stop_condition": "target_out_of_region"}},
+            ],
+            "edges": [
+                {"from": "M1", "to": "S1", "on": "completed"},
+                {"from": "S1", "to": "R1", "on": "found"},
+                {"from": "R1", "to": "RT", "on": "completed"},
+                {"from": "S1", "to": "RT", "on": "not_found"},
+                {"from": "R1", "to": "M2", "on": "completed"},
+                {"from": "M2", "to": "H2", "on": "completed"},
+            ],
+        }))
+        self.assertEqual(r_mix["status"], "OK")
+        self.assertTrue(r_mix["validated"])
+        self.assertIn("从西南侧切入", r_mix["summary"]["reply"])
+        art_mix = json.loads(Path(r_mix["artifact_file"]).read_text(encoding="utf-8"))
+        found_mix = next(sc for sc in art_mix["data"]["scenarios"] if sc.get("events", {}).get("S1") == "found")
+        synth_mix = found_mix["synthesized_actions"]
+        self.assertEqual(len(synth_mix), 2)
+        self.assertIn("UAV-016", synth_mix)
+        relay_uid = next(u for u in synth_mix if u != "UAV-016")
+        self.assertGreaterEqual(float(fleet[relay_uid]["max_wind_speed"]), 13.0)
+        relay_fp = next(a for a in synth_mix[relay_uid]["actions"] if a["cmd"] == "follow_path")
+        self.assertAlmostEqual(relay_fp["params"]["speed"], slow_speed_for_uav(fleet[relay_uid]), places=2)
+
+        # 3. "cruise" token overrides top-level "max", and unbound center_from search node keeps its speed="max"
+        r_unb = self._track(compile_and_plan({
+            "speed": "max",
+            "return_to_home": False,
+            "nodes": [
+                {"id": "S1", "uav_id": "UAV-326", "action": "search", "speed": "cruise",
+                 "job": {"place": "台北内湖国防部福利总处总库", "shape": "rectangle", "length": 500, "width": 400,
+                         "path_mode": "coverage", "entry_side": "east"},
+                 "params": {"targets": ["停放的导弹发射车"]}},
+                {"id": "T1", "uav_id": "UAV-056", "action": "search", "speed": "max",
+                 "center_from": {"from_step": "S1", "field": "target_position"},
+                 "job": {"shape": "circle", "radius": 200, "path_mode": "coverage", "entry_side": "north"},
+                 "params": {"targets": ["停放的导弹发射车"]}},
+            ],
+            "edges": [{"from": "S1", "to": "T1", "on": "found"}],
+        }))
+        self.assertEqual(r_unb["status"], "OK")
+        self.assertTrue(r_unb["validated"])
+        art_unb = json.loads(Path(r_unb["artifact_file"]).read_text(encoding="utf-8"))
+        found_unb = next(sc for sc in art_unb["data"]["scenarios"] if sc.get("events", {}).get("S1") == "found")
+        fe_056 = next(a for a in found_unb["synthesized_actions"]["UAV-056"]["actions"] if a["cmd"] == "fuel_explore")
+        self.assertAlmostEqual(fe_056["params"]["max_vel"], float(fleet["UAV-056"]["max_speed"]), places=2)
+
 
 if __name__ == "__main__":
     unittest.main()
